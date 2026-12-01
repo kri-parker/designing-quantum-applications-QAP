@@ -79,6 +79,13 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=3)
     parser.add_argument("--top", type=int, default=10, help="Combinations to list.")
     parser.add_argument(
+        "--ping",
+        type=int,
+        default=60,
+        metavar="SECONDS",
+        help="Seconds between job status updates on hardware (default: 60).",
+    )
+    parser.add_argument(
         "--track_samples",
         "--track-samples",
         action="store_true",
@@ -93,6 +100,8 @@ def main() -> int:
         help="Solve exactly by checking every assignment instead of running QAOA.",
     )
     args = parser.parse_args()
+    if args.ping < 1:
+        parser.error("--ping must be at least 1 second")
 
     try:
         dist, flow = load_problem(args.input)
@@ -122,6 +131,7 @@ def main() -> int:
         args.maxiter,
         args.seed,
         args.track_samples,
+        args.ping,
     )
 
     RESULTS.mkdir(exist_ok=True)

@@ -15,6 +15,7 @@ with one it runs on IBM hardware inside a single Session.
 """
 
 import time
+from functools import partial
 
 import numpy as np
 from encoding import bits_from_key, build_ansatz, decode_ans
@@ -55,7 +56,86 @@ def get_primitives(backend_name: str | None):
     return backend, EstimatorV2(mode=session), SamplerV2(mode=session), session
 
 
-def run_qaoa(estimator, circuit, hamiltonian, x0, shots: int, maxiter: int):
+def describe_job(job, backend) -> str:
+    """One-line status of a hardware job.
+
+    IBM does not report a job's place in line, only how many jobs are pending
+    on the whole backend. That count can include this job, and it does not
+    say how many jobs will run before it.
+
+    Args:
+        job: IBM Runtime job.
+        backend: IBM backend the job runs on.
+
+    Returns:
+        The status, with the backend's pending job count if it is queued.
+    """
+    status = job.status()
+    if status != "QUEUED":
+        return str(status).lower()
+    try:
+        pending = backend.status().pending_jobs
+    except Exception:  # the count is only informative, so never fail over it
+        return "queued (number of pending jobs unavailable)"
+    return f"queued, {pending} jobs pending on {backend.name}"
+
+
+def wait_for_result(job, label: str, backend=None, ping: float = 60):
+    """Wait for a job, printing its status every so often on hardware.
+
+    If IBM can't be reached, it says so and keeps trying, because the job
+    carries on without us. Failed and cancelled jobs still raise an error.
+
+    Args:
+        job: Job returned by a primitive's ``run``.
+        label: What the job is for, shown in each status line.
+        backend: IBM backend, or None on the simulator, which prints nothing.
+        ping: Seconds between status lines. The first comes after at most 10.
+
+    Returns:
+        The job's result.
+    """
+    if backend is None:
+        return job.result()
+    from qiskit_ibm_runtime.api.exceptions import RequestsApiError
+    from qiskit_ibm_runtime.exceptions import RuntimeJobTimeoutError
+    from requests.exceptions import RequestException
+
+    start = time.monotonic()
+    delay = min(10, ping)
+    while True:
+        try:
+            try:
+                return job.result(timeout=delay)
+            except RuntimeJobTimeoutError:  # not finished yet
+                message = describe_job(job, backend)
+        except (RequestsApiError, RequestException) as exc:
+            # No reply (-1), timeouts, rate limits and server errors can clear
+            # up by themselves. Anything else, like a missing job, will not.
+            code = getattr(exc, "status_code", -1)
+            if code not in (-1, 408, 429) and code < 500:
+                raise
+            message = "can't reach IBM, will keep trying"
+            time.sleep(delay)
+        waited = int(time.monotonic() - start)
+        print(
+            f"    [{time.strftime('%H:%M:%S')}] {label}: {message} "
+            f"(waited {waited // 60}m {waited % 60:02d}s, job {job.job_id()})",
+            flush=True,
+        )
+        delay = ping
+
+
+def run_qaoa(
+    estimator,
+    circuit,
+    hamiltonian,
+    x0,
+    shots: int,
+    maxiter: int,
+    label: str = "QAOA",
+    wait=wait_for_result,
+):
     """Minimize <H>(theta) with COBYLA.
 
     Args:
@@ -65,6 +145,8 @@ def run_qaoa(estimator, circuit, hamiltonian, x0, shots: int, maxiter: int):
         x0: Starting angles (beta, gamma) in radians.
         shots: Shots per energy estimate.
         maxiter: Maximum optimizer iterations.
+        label: Name of this restart, shown in the job status lines.
+        wait: Called as ``wait(job, label)`` to get a job's result.
 
     Returns:
         (optimizer result, list of every energy evaluated, list of the
@@ -78,7 +160,8 @@ def run_qaoa(estimator, circuit, hamiltonian, x0, shots: int, maxiter: int):
     def cost(theta):
         """Energy at the angles ``theta``, recorded in ``history``."""
         job = estimator.run([(circuit, hamiltonian, theta, precision)])
-        history.append(float(job.result()[0].data.evs))
+        result = wait(job, f"{label}, step {len(history) + 1}")
+        history.append(float(result[0].data.evs))
         thetas.append([float(t) for t in theta])
         return history[-1]
 
@@ -134,7 +217,16 @@ def best_sample(counts: dict, Q: np.ndarray, offset: float) -> dict:
     }
 
 
-def sample_steps(sampler, circuit, thetas, Q, offset, shots: int) -> list[dict]:
+def sample_steps(
+    sampler,
+    circuit,
+    thetas,
+    Q,
+    offset,
+    shots: int,
+    label: str = "step samples",
+    wait=wait_for_result,
+) -> list[dict]:
     """Best sample at every optimizer step of one restart, using one job.
 
     Args:
@@ -144,12 +236,14 @@ def sample_steps(sampler, circuit, thetas, Q, offset, shots: int) -> list[dict]:
         Q: Scaled QUBO matrix.
         offset: Constant term of the QUBO.
         shots: Shots per step.
+        label: Name of this job, shown in its status lines.
+        wait: Called as ``wait(job, label)`` to get a job's result.
 
     Returns:
         One ``best_sample`` record per step.
     """
     job = sampler.run([(circuit, np.array(thetas))], shots=shots)
-    meas = job.result()[0].data.meas
+    meas = wait(job, label)[0].data.meas
     return [
         best_sample(meas.get_counts(k), Q, offset) for k in range(len(thetas))
     ]
@@ -165,6 +259,7 @@ def run(
     maxiter=150,
     seed=1,
     track_samples=False,
+    ping=60,
 ) -> dict:
     """Optimize the QAOA circuit, sample it, and return the results.
 
@@ -180,6 +275,7 @@ def run(
         track_samples: Also sample the circuit at every optimizer step and
             keep the best bitstring of each. This takes one extra job per
             restart, with ``shots`` shots for every step.
+        ping: Seconds between job status lines on hardware.
 
     Returns:
         The problem, the settings, the energy and angle history of every
@@ -190,6 +286,12 @@ def run(
     hamiltonian = build_hamiltonian(dist,flows)
     ansatz = build_ansatz(hamiltonian, reps)
     backend, estimator, sampler, session = get_primitives(backend_name)
+    # Only hardware jobs have a queue to report on.
+    wait = partial(
+        wait_for_result,
+        backend=backend if session is not None else None,
+        ping=ping,
+    )
 
     pm = generate_preset_pass_manager(backend=backend, optimization_level=3)
     # Transpile once: pick physical qubits and rewrite the gates into the
@@ -214,7 +316,7 @@ def run(
                 [rng.uniform(0, np.pi / 2, reps), rng.uniform(0, 0.5, reps)]
             )
             result, hist, thetas = run_qaoa(
-                estimator, isa, isa_h, x0, shots, maxiter
+                estimator, isa, isa_h, x0, shots, maxiter, f"start {s}", wait
             )
             print(
                 f"  start {s}: best <H> = {min(hist):+.3f} "
@@ -227,11 +329,8 @@ def run(
         # Fix the best angles, add measurements, and sample the circuit.
         measured = ansatz.assign_parameters(best.x)
         measured.measure_all()
-        counts = (
-            sampler.run([pm.run(measured)], shots=shots)
-            .result()[0]
-            .data.meas.get_counts()
-        )
+        job = sampler.run([pm.run(measured)], shots=shots)
+        counts = wait(job, "final sampling")[0].data.meas.get_counts()
         if track_samples:
             # The main results are already in hand, so a failure here must
             # not throw them away.
@@ -240,8 +339,11 @@ def run(
                 circuit = add_measurements(isa, ansatz.num_qubits)
                 for s, thetas in enumerate(theta_history):
                     print(f"  sampling the {len(thetas)} steps of start {s}")
+                    label = f"start {s}, step samples"
                     best_samples.append(
-                        sample_steps(sampler, circuit, thetas, Q, offset, shots)
+                        sample_steps(
+                            sampler, circuit, thetas, Q, offset, shots, label, wait
+                        )
                     )
             except Exception as exc:
                 best_samples = []
