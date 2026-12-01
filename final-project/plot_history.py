@@ -1,0 +1,258 @@
+"""Plot the QAOA energy history from a results file.
+
+    python final-project/plot_history.py results/example_input_aer_simulator.json
+
+Draws one line per optimizer restart and marks two energies:
+
+- the global minimum of H_C over every bitstring, valid or not
+- the worst valid energy, which is the most expensive valid assignment
+
+If the run used main.py --track_samples, a second panel shows the
+lowest-energy bitstring sampled at each step: filled if it is a valid
+assignment, hollow if it is not. Those samples are taken after the run, at
+the angles of each step, so they are not the shots behind the average.
+
+Both energies are computed from the flows and distances in the results file,
+scaled the same way as ops.build_hamiltonian, so they line up with the
+history. They are not the costs from total_cost: for a valid assignment,
+cost = energy * max(dist) * max(flow). This assumes the run used
+ops.default_penalty.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")  # draw to a file
+import matplotlib.pyplot as plt
+import numpy as np
+from generate_test_cases import all_costs
+from matplotlib.ticker import LogLocator, NullLocator
+from ops import scaled_qubo
+
+COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]  # color-blind-safe order
+INK, MUTED, GRID, SURFACE = "#0b0b0b", "#b4b2ab", "#e6e5e1", "#fcfcfb"
+MAX_EXACT_QUBITS = 25  # every bitstring up to n = 5; n = 6 would be 2^36
+
+
+def global_min(Q: np.ndarray, offset: float) -> float:
+    """Lowest x^T Q x + offset over all 2^N bitstrings.
+
+    Splits the bits into two halves, x = (l, r), so the energy is
+    E(l) + E(r) + l^T C r and each block of it is one matrix product.
+    """
+    a = len(Q) // 2
+
+    def half(q_block):
+        size = len(q_block)
+        x = ((np.arange(2**size)[:, None] >> np.arange(size)) & 1).astype(float)
+        return x, np.sum((x @ q_block) * x, axis=1)
+
+    left, e_left = half(Q[:a, :a])
+    right, e_right = half(Q[a:, a:])
+    cross = left @ (Q[:a, a:] + Q[a:, :a].T)
+    best = np.inf
+    for s in range(0, len(left), 256):  # in blocks, to limit memory
+        block = e_left[s : s + 256, None] + e_right + cross[s : s + 256] @ right.T
+        best = min(best, block.min())
+    return float(best + offset)
+
+
+def reference_energies(dist, flow) -> tuple[float, float, bool]:
+    """Energies to mark on the plot.
+
+    Returns:
+        (minimum, worst_valid, exact). ``exact`` is False when there are too
+        many qubits to check every bitstring. The minimum is then only the
+        best valid energy, and an invalid bitstring could be lower.
+    """
+    dist = np.array(dist, dtype=float)
+    flow = np.array(flow, dtype=float)
+    dist, flow = dist / dist.max(), flow / flow.max()
+
+    # The penalty is zero for a valid assignment, so its energy is its cost.
+    extremes = [(c.min(), c.max()) for _, c in all_costs(dist, flow)]
+    best_valid = float(min(lo for lo, _ in extremes))
+    worst_valid = float(max(hi for _, hi in extremes))
+
+    if flow.size > MAX_EXACT_QUBITS:
+        return best_valid, worst_valid, False
+    return global_min(*scaled_qubo(dist, flow)), worst_valid, True
+
+
+def restart_styles(history: list[list[float]], best: int) -> list[dict]:
+    """Line style of each restart, the same in both panels.
+
+    Each restart gets its own color. With more than four, only the best one
+    is colored and the rest are gray.
+    """
+    if len(history) <= len(COLORS):
+        return [
+            {"color": COLORS[k], "label": f"Start {k}", "zorder": 3}
+            for k in range(len(history))
+        ]
+    styles = [{"color": MUTED, "label": None, "zorder": 2} for _ in history]
+    styles[1 if best == 0 else 0]["label"] = "Other starts"
+    styles[best] = {
+        "color": COLORS[0],
+        "label": f"Start {best} (best)",
+        "zorder": 4,
+    }
+    return styles
+
+
+def finish_panel(
+    ax, energies: list[float], low: float, low_name: str, worst: float, log: bool
+) -> None:
+    """Mark the reference energies, then set the energy axis and the legend."""
+    # The two energies can be close together, so their labels sit in the right
+    # margin, one above its line and one below.
+    for y, name, dash, va in [
+        (worst, "Worst valid", "--", "bottom"),
+        (low, low_name, "-", "top"),
+    ]:
+        ax.axhline(y, color=INK, lw=1.5, ls=dash, zorder=1, label=name)
+        ax.annotate(
+            f"{name}: {y:.2f}",
+            xy=(1, y),
+            xycoords=("axes fraction", "data"),
+            xytext=(6, 0),
+            textcoords="offset points",
+            va=va,
+            color=INK,
+            fontsize=9,
+        )
+
+    bottom, top = min(low, *energies), max(worst, *energies)
+    if log:
+        if bottom <= 0:
+            raise ValueError("--log needs every energy to be above zero")
+        ax.set_yscale("log")
+        ax.yaxis.set_major_locator(LogLocator(subs=(1, 2, 3, 5)))
+        ax.yaxis.set_major_formatter("{x:g}")  # 20, not 2 x 10^1
+        ax.yaxis.set_minor_locator(NullLocator())
+    else:
+        pad = 0.06 * (top - bottom) or 1.0
+        ax.set_ylim(bottom - pad, top + pad)
+    ax.set_facecolor(SURFACE)
+    ax.grid(axis="y", color=GRID, lw=1)
+    ax.set_axisbelow(True)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(frameon=False, fontsize=9)
+
+
+def plot_samples(ax, samples: list[list[dict]], styles: list[dict]) -> None:
+    """Draw the best sample at each step, filled if valid, hollow if not."""
+    for records, style in zip(samples, styles):
+        steps = np.arange(1, len(records) + 1)
+        energy = np.array([r["energy"] for r in records])
+        valid = np.array([r["valid"] for r in records], dtype=bool)
+        look = {"color": style["color"], "zorder": style["zorder"]}
+        ax.plot(steps, energy, lw=1, alpha=0.5, label=style["label"], **look)
+        ax.plot(steps[valid], energy[valid], "o", ms=5, **look)
+        ax.plot(steps[~valid], energy[~valid], "o", ms=5, mfc=SURFACE, **look)
+    # Legend entries that explain the marker shapes.
+    ax.plot([], [], "o", ms=5, color=INK, label="Valid")
+    ax.plot([], [], "o", ms=5, color=INK, mfc=SURFACE, label="Invalid")
+
+
+def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
+    """Draw the history with both reference energies and save it."""
+    history, samples = data["history"], data.get("best_samples")
+    low, worst, exact = reference_energies(data["dists"], data["flows"])
+    low_name = "Global min" if exact else "Best valid"
+    best = min(range(len(history)), key=lambda k: min(history[k]))
+    styles = restart_styles(history, best)
+
+    # The best samples get their own panel and scale, because they sit in a
+    # narrow band far below the averages.
+    fig, axes = plt.subplots(
+        2 if samples else 1,
+        1,
+        figsize=(9, 8.5 if samples else 5),
+        sharex=True,
+        squeeze=False,
+        constrained_layout=True,
+    )
+    fig.set_facecolor(SURFACE)
+    ax = axes[0, 0]
+    for energies, style in zip(history, styles):
+        ax.plot(range(1, len(energies) + 1), energies, lw=2, **style)
+
+    # Mark the lowest average energy any restart reached.
+    i = int(np.argmin(history[best]))
+    reached = history[best][i]
+    ax.plot(
+        i + 1,
+        reached,
+        "o",
+        ms=9,
+        mec=SURFACE,
+        mew=2,
+        color=styles[best]["color"],
+        zorder=5,
+        label=f"Lowest reached: {reached:.2f}",
+    )
+    ax.set_title(title, loc="left", color=INK)
+    ax.set_ylabel(r"$\langle H_C \rangle$ (scaled cost + penalties)")
+    finish_panel(ax, [e for h in history for e in h], low, low_name, worst, log)
+
+    if samples:
+        ax = axes[1, 0]
+        plot_samples(ax, samples, styles)
+        ax.set_title("Best single sample at each step", loc="left", color=INK)
+        ax.set_ylabel("Energy of that sample")
+        steps = [r for records in samples for r in records]
+        finish_panel(ax, [r["energy"] for r in steps], low, low_name, worst, log)
+    ax.set_xlim(left=0.5)
+    ax.set_xlabel("Energy evaluation")
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+
+    print(f"{low_name + ' energy:':<22}{low:.4f}")
+    if not exact:
+        print("  (too many qubits to check invalid bitstrings, which could be lower)")
+    print(f"{'Worst valid energy:':<22}{worst:.4f}")
+    print(f"{'Lowest average:':<22}{reached:.4f} (start {best}, evaluation {i + 1})")
+    if samples:
+        valid = sum(r["valid"] for r in steps)
+        hits = sum(r["energy"] <= low + 1e-6 for r in steps)
+        print(f"{'Best sample valid:':<22}{valid} of {len(steps)} steps")
+        print(f"{low_name + ' sampled:':<22}{hits} of {len(steps)} steps")
+    else:
+        print("No per-step samples in this file (run main.py with --track_samples)")
+    print(f"Saved {out}")
+
+
+def main() -> None:
+    """Parse the command line and make the plot."""
+    parser = argparse.ArgumentParser(description="Plot a QAOA energy history.")
+    parser.add_argument("results", type=Path, help="Results JSON from main.py.")
+    parser.add_argument(
+        "-o",
+        "--out",
+        type=Path,
+        help="Image to write (default: <results>_history.png beside the JSON).",
+    )
+    parser.add_argument("--log", action="store_true", help="Use a log energy axis.")
+    args = parser.parse_args()
+
+    try:
+        data = json.loads(args.results.read_text())
+    except (OSError, ValueError) as exc:
+        parser.error(f"could not read {args.results}: {exc}")
+    missing = [k for k in ("history", "flows", "dists") if not data.get(k)]
+    if missing:
+        parser.error(f"{args.results} has no {', '.join(missing)}")
+
+    out = args.out or args.results.with_name(f"{args.results.stem}_history.png")
+    try:
+        plot(data, f"QAOA convergence: {args.results.stem}", out, args.log)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,68 @@
+{
+  "description": "Facilities 2 and 3 have identical flows, so swapping them never changes the cost and there are at least 2 optima",
+  "n": 4,
+  "qubits": 16,
+  "distances": [
+    [
+      0.0,
+      9.1,
+      6.1,
+      6.3
+    ],
+    [
+      9.1,
+      0.0,
+      3.0,
+      4.2
+    ],
+    [
+      6.1,
+      3.0,
+      0.0,
+      3.0
+    ],
+    [
+      6.3,
+      4.2,
+      3.0,
+      0.0
+    ]
+  ],
+  "flows": [
+    [
+      0.0,
+      6.0,
+      10.0,
+      10.0
+    ],
+    [
+      6.0,
+      0.0,
+      10.0,
+      10.0
+    ],
+    [
+      10.0,
+      10.0,
+      0.0,
+      2.0
+    ],
+    [
+      10.0,
+      10.0,
+      2.0,
+      0.0
+    ]
+  ],
+  "optimum": {
+    "cost": 464.4,
+    "assignment": [
+      2,
+      3,
+      0,
+      1
+    ],
+    "num_optimal": 4,
+    "worst_cost": 535.6
+  }
+}

@@ -20,40 +20,45 @@ city b. The table does not have to be symmetric.
 import json
 from pathlib import Path
 
+import itertools
 import numpy as np
 from qiskit.quantum_info import SparsePauliOp
 
 
-def load_problem(path: str | Path) -> tuple[list[str], np.ndarray]:
-    """Read a problem file of the form {"cities": [names], "costs": [[...]]}.
+def load_problem(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Read a problem file of the form {"distances": [[...]], "flows": [[...]]}.
 
     Args:
         path: Path of the JSON file.
 
     Returns:
-        (names, costs): the city names and the cost matrix.
+        (distances, flows): distance and flow matricies
 
     Raises:
-        ValueError: If the cost matrix is not square with one row per city,
-            or there are fewer than 3 cities.
+        ValueError: If the distance and flow matrices is not square with one row facility
+            or there are fewer than 3 facility.
     """
     data = json.loads(Path(path).read_text())
-    names, costs = data["cities"], np.array(data["costs"], dtype=float)
-    if costs.shape != (len(names), len(names)):
+    distances, flows = np.array(data["distances"], dtype=float), np.array(data["flows"], dtype=float)
+    if flows.shape != (len(flows), len(flows)):
         raise ValueError(
-            f"costs must be {len(names)}x{len(names)}, got {costs.shape}"
+            f"flows matrix must be sqaure"
         )
-    if len(names) < 3:
-        raise ValueError("need at least 3 cities")
-    return names, costs
+    if distances.shape != (len(distances), len(distances)):
+        raise ValueError(
+            f"distances matrix must be sqaure"
+        )
+    if len(distances) < 3:
+        raise ValueError("need at least 3 facilities")
+    return distances, flows
 
 
 def var(city: int, pos: int, n: int) -> int:
     """Qubit index of the bit x[city, pos].
 
     Args:
-        city: City, 1 to n - 1.
-        pos: Step of the tour, 1 to n - 1.
+        city: City, 1 to n .
+        pos: Step of the tour, 1 to n .
         n: Number of cities.
 
     Returns:
@@ -62,11 +67,10 @@ def var(city: int, pos: int, n: int) -> int:
     return (city - 1) * (n - 1) + (pos - 1)
 
 
-def tsp_qubo(dist: np.ndarray, penalty: float) -> tuple[np.ndarray, float]:
-    """QUBO matrix of the traveling salesman problem.
+def QAP_qubo(dist: np.ndarray,flow: np.ndarray, penalty: float) -> tuple[np.ndarray, float]:
+    """QUBO matrix of the QAP.
 
-    Travel cost: add d(a, b) when city a is at step t and city b is at step
-    t + 1, plus the legs out of and back to the fixed city 0.
+    Total cost: sum d(a,b)*flow(a,b) for facility at location a and b
 
     Penalty: for each city, A * (1 - sum_t x[c,t])^2 is zero only if the city
     is visited exactly once. For each step, A * (1 - sum_c x[c,t])^2 is zero
@@ -79,39 +83,25 @@ def tsp_qubo(dist: np.ndarray, penalty: float) -> tuple[np.ndarray, float]:
     Returns:
         (Q, offset) with Q upper triangular, so E(x) = x^T Q x + offset.
     """
-    n = len(dist)
-    m = n - 1
-    Q = np.zeros((m * m, m * m))
-    offset = 0.0
-    cities = range(1, n)
+    n = len(flow)
+    v = lambda i, k: i * n + k          # flatten (facility, location) -> index
+    Q = np.zeros((n * n, n * n))
 
-    def add(i, j, w):
-        """Add w * x_i * x_j to Q.
+    # Objective: flow * distance
+    for i, j, k, l in itertools.product(range(n), repeat=4):
+        if i != j and k != l:
+            Q[v(i, k), v(j, l)] += flow[i][j] * dist[k][l]
 
-        For i == j this is w * x_i, because a bit squared is itself, so linear
-        terms live on the diagonal of Q.
-        """
-        Q[min(i, j), max(i, j)] += w
-
-    for c in cities:
-        add(var(c, 1, n), var(c, 1, n), dist[0, c])  # leave city 0
-        add(var(c, m, n), var(c, m, n), dist[c, 0])  # return to city 0
-        for c2 in cities:
-            if c2 != c:
-                for t in range(1, m):
-                    add(var(c, t, n), var(c2, t + 1, n), dist[c, c2])
-
-    # Each group of bits must hold exactly one 1. Expanding the square gives
-    # (1 - sum x)^2 = 1 - sum x_i + 2 sum_{i<j} x_i x_j.
-    one_city_all_steps = [[var(c, t, n) for t in cities] for c in cities]
-    one_step_all_cities = [[var(c, t, n) for c in cities] for t in cities]
-    for g in one_city_all_steps + one_step_all_cities:
-        offset += penalty
-        for a, i in enumerate(g):
-            add(i, i, -penalty)
-            for j in g[a + 1 :]:
-                add(i, j, 2 * penalty)
-    return Q, offset
+    # Penalties: one location per facility, one facility per location
+    for i in range(n):
+        for k in range(n):
+            Q[v(i, k), v(i, k)] -= 2 * penalty          # -P from the row, -P from the column
+            for m in range(n):
+                if m != k:
+                    Q[v(i, k), v(i, m)] += penalty      # same facility, two locations
+                if m != i:
+                    Q[v(i, k), v(m, k)] += penalty      # same location, two facilities
+    return Q, 2*n*penalty
 
 
 def qubo_to_ising(Q: np.ndarray, offset: float) -> SparsePauliOp:
@@ -160,7 +150,7 @@ def _z_label(n: int, *qubits: int) -> str:
     return "".join(reversed(label))
 
 
-def default_penalty(dist: np.ndarray) -> float:
+def default_penalty(dist: np.ndarray, flow : np.ndarray) -> float:
     """Penalty weight large enough that breaking a rule never pays.
 
     Args:
@@ -169,11 +159,32 @@ def default_penalty(dist: np.ndarray) -> float:
     Returns:
         Twice the longest leg.
     """
-    return 2 * float(dist.max())
+    return 2 * float(dist.max()) * float(flow.max())
+
+
+def scaled_qubo(
+    dist: np.ndarray, flow: np.ndarray, penalty: float | None = None
+) -> tuple[np.ndarray, float]:
+    """QUBO of the scaled problem, the one ``build_hamiltonian`` converts.
+
+    Args:
+        dist: Distance matrix.
+        flow: Flow matrix.
+        penalty: Penalty weight for the scaled costs, or None for
+            ``default_penalty``.
+
+    Returns:
+        (Q, offset) with Q upper triangular, so E(x) = x^T Q x + offset.
+    """
+    dist = np.asarray(dist) / np.max(dist)
+    flow = np.asarray(flow) / np.max(flow)
+    penalty = penalty if penalty is not None else default_penalty(dist,flow)
+    Q, offset = QAP_qubo(dist, flow, penalty)
+    return np.triu(Q) + np.triu(Q.T, 1), offset
 
 
 def build_hamiltonian(
-    dist: np.ndarray, penalty: float | None = None
+    dist: np.ndarray, flow: np.ndarray, penalty: float | None = None
 ) -> SparsePauliOp:
     """Cost Hamiltonian for a cost matrix.
 
@@ -189,12 +200,10 @@ def build_hamiltonian(
     Returns:
         The Ising Hamiltonian H_C.
     """
-    dist = np.asarray(dist) / np.max(dist)
-    penalty = penalty if penalty is not None else default_penalty(dist)
-    return qubo_to_ising(*tsp_qubo(dist, penalty))
+    return qubo_to_ising(*scaled_qubo(dist, flow, penalty))
 
 
-def qubo_energy(bits: str, dist: np.ndarray, penalty: float) -> float:
+def qubo_energy(bits: str, dist: np.ndarray,flow: np.ndarray, penalty: float) -> float:
     """Classical QUBO energy of a bitstring.
 
     It equals the diagonal entry of H for the same bitstring when ``dist`` is
@@ -202,12 +211,13 @@ def qubo_energy(bits: str, dist: np.ndarray, penalty: float) -> float:
 
     Args:
         bits: Bitstring in qubit order.
-        dist: Cost matrix.
+        dist: Distance matrix.
+        flow: Flow matrix
         penalty: Penalty weight.
 
     Returns:
         The energy E(x).
     """
     x = np.array([int(b) for b in bits], dtype=float)
-    Q, offset = tsp_qubo(dist, penalty)
+    Q, offset = QAP_qubo(dist,flow, penalty)
     return float(x @ Q @ x + offset)

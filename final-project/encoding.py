@@ -49,10 +49,7 @@ def decode_ans(bits: str, n_facilities: int) -> list[int] | None:
         The solution [0, c1, c2, ...], or None if the bits are not a valid solution.
     """
     m = n_facilities 
-    x = [
-        [int(bits[(c) * m + (t )]) for t in range(1, n_facilities)]
-        for c in range(1, n_facilities)
-    ]
+    x = [[int(bits[i * m + k]) for k in range(m)] for i in range(m)]
     rows_ok = all(sum(row) == 1 for row in x)
     cols_ok = all(sum(col) == 1 for col in zip(*x))
     if not (rows_ok and cols_ok):
@@ -60,10 +57,10 @@ def decode_ans(bits: str, n_facilities: int) -> list[int] | None:
     order = [0] * m
     for c, row in enumerate(x, start=1):
         order[row.index(1)] = c
-    return [0, *order]
+    return [row.index(1) for row in x]
 
 
-def total_cost(tour: list[int], dist, flow) -> float:
+def total_cost(p: list[int], dist, flow) -> float:
     """Total cost of the solution
 
     Args:
@@ -74,7 +71,7 @@ def total_cost(tour: list[int], dist, flow) -> float:
     Returns:
         The total cost.
     """
-    return np.sum(dist * flow) / 2
+    return sum(flow[i][j] * dist[p[i]][p[j]] for i in range(len(p)) for j in range(len(p)))
 
 
 def build_ansatz(cost: SparsePauliOp, reps: int = 2) -> QAOAAnsatz:
