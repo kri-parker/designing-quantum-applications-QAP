@@ -324,7 +324,7 @@ def run(
         "shots": shots,
         "seconds": time.perf_counter() - t0,
         "theta": best.x.tolist(),
-        "energy_source": "sampler",  # older files used the Estimator
+        "energy_source": "sampler", 
         "history": history,
         "theta_history": theta_history,
         "best_samples": best_samples,

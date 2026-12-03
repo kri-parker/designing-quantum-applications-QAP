@@ -4,7 +4,8 @@
 
 The input is a JSON file with distances and flows (see example).
  The script runs QAOA to find a cheap solutions that is valid.
-It prints the sampled tours ranked by cost and saves a figure with the best tour and the tour spectrum.
+It saves the results to results/ and prints the valid assignments from the
+final sampling, ranked by cost. To plot a run, use plot_history.py.
 
 Without --backend the circuit runs on the Aer simulator. A problem with n
 facilities uses n^2 qubits, so the simulator handles up to 4 cities.
@@ -128,7 +129,7 @@ def main() -> int:
     RESULTS.mkdir(exist_ok=True)
     stem = RESULTS / f"{args.input.stem}_{data['backend']}"
     stem.with_suffix(".json").write_text(json.dumps(data, indent=2))
-    analyze(data, stem.with_suffix(".png"), args.top)
+    analyze(data, args.top)
     return 0
 
 
