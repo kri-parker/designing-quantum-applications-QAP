@@ -86,14 +86,6 @@ def main() -> int:
         help="Seconds between job status updates on hardware (default: 60).",
     )
     parser.add_argument(
-        "--track_samples",
-        "--track-samples",
-        action="store_true",
-        help="Also save the best sample at every optimizer step, for "
-        "plot_history.py. Adds one job per restart, with --shots shots for "
-        "every step, so it uses more QPU time on hardware.",
-    )
-    parser.add_argument(
         "--brute_force",
         "--brute-force",
         action="store_true",
@@ -130,7 +122,6 @@ def main() -> int:
         args.shots,
         args.maxiter,
         args.seed,
-        args.track_samples,
         args.ping,
     )
 

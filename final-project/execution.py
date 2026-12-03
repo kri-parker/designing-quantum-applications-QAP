@@ -3,12 +3,20 @@
 The variational loop:
 
     1. A classical optimizer (COBYLA) proposes the QAOA angles (beta, gamma).
-    2. The Estimator runs the circuit and returns the average energy <H>.
+    2. The Sampler measures the circuit, and the average energy <H> is
+       computed from those bitstrings with the QUBO.
     3. The optimizer lowers <H> and goes back to step 1.
 
+H_C only has Z terms, so one set of measured bitstrings gives both the
+average energy and the individual samples. Each step also records its best
+sample and how many of its samples were valid, at no extra quantum cost.
+
+Unlike IBM's Estimator, the Sampler does not correct for measurement errors,
+so energies on hardware come from the raw counts.
+
 Because the landscape has many local minima, the loop is restarted from a
-few random points. The best angles found are then used to sample the circuit,
-and the counts go to analysis.py.
+few random points. The best angles found are then used to sample the circuit
+once more, and those counts go to analysis.py.
 
 Called from main.py. With no backend name it runs on the Aer simulator;
 with one it runs on IBM hardware inside a single Session.
@@ -18,42 +26,35 @@ import time
 from functools import partial
 
 import numpy as np
-from encoding import bits_from_key, build_ansatz, decode_ans
+from encoding import build_ansatz
 from ops import build_hamiltonian, scaled_qubo
 from qiskit import ClassicalRegister
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit_aer import AerSimulator
-from qiskit_aer.primitives import EstimatorV2 as AerEstimator
 from qiskit_aer.primitives import SamplerV2 as AerSampler
 from scipy.optimize import minimize
 
 
 def get_primitives(backend_name: str | None):
-    """Create the backend, the Estimator, the Sampler and, on hardware, a Session.
+    """Create the backend, the Sampler and, on hardware, a Session.
 
     Args:
         backend_name: IBM backend name, or None for the Aer simulator.
 
     Returns:
-        (backend, estimator, sampler, session). The session is None on the
-        simulator.
+        (backend, sampler, session). The session is None on the simulator.
     """
     if backend_name is None:
-        return AerSimulator(), AerEstimator(), AerSampler(), None
+        return AerSimulator(), AerSampler(), None
     # Only hardware runs need qiskit_ibm_runtime and a saved IBM account.
-    from qiskit_ibm_runtime import (
-        EstimatorV2,
-        QiskitRuntimeService,
-        SamplerV2,
-        Session,
-    )
+    from qiskit_ibm_runtime import QiskitRuntimeService, SamplerV2, Session
 
     backend = QiskitRuntimeService().backend(backend_name)
     # A Session keeps our place at the front of the queue for the whole loop.
     # Without it, every step (which needs the previous result) would wait in
     # line again.
     session = Session(backend=backend)
-    return backend, EstimatorV2(mode=session), SamplerV2(mode=session), session
+    return backend, SamplerV2(mode=session), session
 
 
 def describe_job(job, backend) -> str:
@@ -126,47 +127,86 @@ def wait_for_result(job, label: str, backend=None, ping: float = 60):
         delay = ping
 
 
+def summarize_counts(counts: dict, Q: np.ndarray, offset: float):
+    """Average energy and best sample of one set of counts.
+
+    Args:
+        counts: Counts from the Sampler, with qubit 0 rightmost in each key.
+        Q: Scaled QUBO matrix, see ``ops.scaled_qubo``. Its energies equal
+            H_C's, so the average is the same <H> the Estimator would return.
+        offset: Constant term of the QUBO.
+
+    Returns:
+        (average energy, record). The record has the lowest-energy sample's
+        bits in qubit order, its energy and whether it is valid, plus the
+        fraction of all shots that were valid assignments.
+    """
+    keys = list(counts)
+    weights = np.array([counts[k] for k in keys], dtype=float)
+    n_bits = len(Q)
+    # One row of 0/1 per key, flipped so that column i is qubit i.
+    raw = np.frombuffer("".join(keys).encode(), dtype=np.uint8)
+    x = (raw.reshape(len(keys), n_bits) - ord("0"))[:, ::-1].astype(float)
+    energies = np.sum((x @ Q) * x, axis=1) + offset
+
+    n = round(n_bits**0.5)
+    grid = x.reshape(len(keys), n, n)  # bit i * n + k is x[i, k]
+    valid = np.all(grid.sum(axis=2) == 1, axis=1) & np.all(grid.sum(axis=1) == 1, axis=1)
+
+    k = int(np.argmin(energies))
+    record = {
+        "bits": "".join(str(int(b)) for b in x[k]),
+        "energy": float(energies[k]),
+        "valid": bool(valid[k]),
+        "valid_fraction": float(weights[valid].sum() / weights.sum()),
+    }
+    return float(weights @ energies / weights.sum()), record
+
+
 def run_qaoa(
-    estimator,
+    sampler,
     circuit,
-    hamiltonian,
+    Q,
+    offset,
     x0,
     shots: int,
     maxiter: int,
     label: str = "QAOA",
     wait=wait_for_result,
 ):
-    """Minimize <H>(theta) with COBYLA.
+    """Minimize <H>(theta) with COBYLA, measuring <H> with the Sampler.
 
     Args:
-        estimator: Estimator primitive that returns <H>.
-        circuit: Transpiled QAOA circuit.
-        hamiltonian: Cost Hamiltonian on the same qubit layout as ``circuit``.
+        sampler: Sampler primitive.
+        circuit: Transpiled QAOA circuit with measurements, angles symbolic.
+        Q: Scaled QUBO matrix.
+        offset: Constant term of the QUBO.
         x0: Starting angles (beta, gamma) in radians.
-        shots: Shots per energy estimate.
+        shots: Shots per step.
         maxiter: Maximum optimizer iterations.
         label: Name of this restart, shown in the job status lines.
         wait: Called as ``wait(job, label)`` to get a job's result.
 
     Returns:
-        (optimizer result, list of every energy evaluated, list of the
-        angles each energy was evaluated at).
+        (optimizer result, energy at each step, angles at each step, sample
+        record at each step from ``summarize_counts``).
     """
-    history, thetas = [], []
-    # The Estimator takes a target standard error rather than a shot count.
-    # For an observable with values near +-1, N shots give about 1 / sqrt(N).
-    precision = 1 / np.sqrt(shots)
+    history, thetas, samples = [], [], []
 
     def cost(theta):
-        """Energy at the angles ``theta``, recorded in ``history``."""
-        job = estimator.run([(circuit, hamiltonian, theta, precision)])
+        """Energy at the angles ``theta``, recorded with its samples."""
+        job = sampler.run([(circuit, theta)], shots=shots)
         result = wait(job, f"{label}, step {len(history) + 1}")
-        history.append(float(result[0].data.evs))
+        energy, record = summarize_counts(
+            result[0].data.meas.get_counts(), Q, offset
+        )
+        history.append(energy)
         thetas.append([float(t) for t in theta])
-        return history[-1]
+        samples.append(record)
+        return energy
 
     result = minimize(cost, x0, method="COBYLA", options={"maxiter": maxiter})
-    return result, history, thetas
+    return result, history, thetas, samples
 
 
 def add_measurements(isa, n_qubits: int):
@@ -194,61 +234,6 @@ def add_measurements(isa, n_qubits: int):
     return measured
 
 
-def best_sample(counts: dict, Q: np.ndarray, offset: float) -> dict:
-    """Lowest-energy bitstring in one set of counts, valid or not.
-
-    Args:
-        counts: Counts from the Sampler.
-        Q: Scaled QUBO matrix, see ``ops.scaled_qubo``.
-        offset: Constant term of the QUBO.
-
-    Returns:
-        Its bits in qubit order, its energy, and whether it is valid.
-    """
-    samples = [bits_from_key(key) for key in counts]
-    x = np.array([[int(b) for b in bits] for bits in samples], dtype=float)
-    energies = np.sum((x @ Q) * x, axis=1) + offset
-    k = int(np.argmin(energies))
-    n = round(len(Q) ** 0.5)
-    return {
-        "bits": samples[k],
-        "energy": float(energies[k]),
-        "valid": decode_ans(samples[k], n) is not None,
-    }
-
-
-def sample_steps(
-    sampler,
-    circuit,
-    thetas,
-    Q,
-    offset,
-    shots: int,
-    label: str = "step samples",
-    wait=wait_for_result,
-) -> list[dict]:
-    """Best sample at every optimizer step of one restart, using one job.
-
-    Args:
-        sampler: Sampler primitive.
-        circuit: Transpiled QAOA circuit with measurements, angles symbolic.
-        thetas: Angles at each step.
-        Q: Scaled QUBO matrix.
-        offset: Constant term of the QUBO.
-        shots: Shots per step.
-        label: Name of this job, shown in its status lines.
-        wait: Called as ``wait(job, label)`` to get a job's result.
-
-    Returns:
-        One ``best_sample`` record per step.
-    """
-    job = sampler.run([(circuit, np.array(thetas))], shots=shots)
-    meas = wait(job, label)[0].data.meas
-    return [
-        best_sample(meas.get_counts(k), Q, offset) for k in range(len(thetas))
-    ]
-
-
 def run(
     flows,
     dist,
@@ -258,7 +243,6 @@ def run(
     shots=4096,
     maxiter=150,
     seed=1,
-    track_samples=False,
     ping=60,
 ) -> dict:
     """Optimize the QAOA circuit, sample it, and return the results.
@@ -269,23 +253,20 @@ def run(
         backend_name: IBM backend name, or None for the Aer simulator.
         reps: Number of QAOA layers p.
         starts: Random restarts of the optimizer.
-        shots: Shots per energy estimate and for the final sampling.
+        shots: Shots per optimizer step and for the final sampling.
         maxiter: Maximum optimizer iterations per restart.
         seed: Seed for the random starting angles.
-        track_samples: Also sample the circuit at every optimizer step and
-            keep the best bitstring of each. This takes one extra job per
-            restart, with ``shots`` shots for every step.
         ping: Seconds between job status lines on hardware.
 
     Returns:
-        The problem, the settings, the energy and angle history of every
-        restart, the best angles, and the sampled counts, as
-        ``analysis.analyze`` expects. With ``track_samples``, also the best
-        sample at every step, unless that extra sampling failed.
+        The problem, the settings, the energy, angles and sample record of
+        every step of every restart, the best angles, and the final counts,
+        as ``analysis.analyze`` expects.
     """
     hamiltonian = build_hamiltonian(dist,flows)
+    Q, offset = scaled_qubo(dist, flows)  # the same energies as hamiltonian
     ansatz = build_ansatz(hamiltonian, reps)
-    backend, estimator, sampler, session = get_primitives(backend_name)
+    backend, sampler, session = get_primitives(backend_name)
     # Only hardware jobs have a queue to report on.
     wait = partial(
         wait_for_result,
@@ -295,10 +276,10 @@ def run(
 
     pm = generate_preset_pass_manager(backend=backend, optimization_level=3)
     # Transpile once: pick physical qubits and rewrite the gates into the
-    # backend's native set. The angles stay symbolic, so this serves every
-    # step of the loop. The Hamiltonian must follow the same qubit layout.
+    # backend's native set. The angles stay symbolic, so this one circuit
+    # serves every step of the loop and the final sampling.
     isa = pm.run(ansatz)
-    isa_h = hamiltonian.apply_layout(isa.layout)
+    circuit = add_measurements(isa, ansatz.num_qubits)
     print(
         f"{isa.num_qubits} qubits, depth {isa.depth()}, "
         f"{isa.num_nonlocal_gates()} two-qubit gates on {backend.name}"
@@ -315,39 +296,22 @@ def run(
             x0 = np.concatenate(
                 [rng.uniform(0, np.pi / 2, reps), rng.uniform(0, 0.5, reps)]
             )
-            result, hist, thetas = run_qaoa(
-                estimator, isa, isa_h, x0, shots, maxiter, f"start {s}", wait
+            result, hist, thetas, samples = run_qaoa(
+                sampler, circuit, Q, offset, x0, shots, maxiter, f"start {s}", wait
             )
+            valid_steps = sum(r["valid_fraction"] > 0 for r in samples)
             print(
                 f"  start {s}: best <H> = {min(hist):+.3f} "
-                f"({len(hist)} evaluations)"
+                f"({len(hist)} evaluations, valid samples at {valid_steps})"
             )
             history.append(hist)
             theta_history.append(thetas)
+            best_samples.append(samples)
             if best is None or result.fun < best.fun:
                 best = result
-        # Fix the best angles, add measurements, and sample the circuit.
-        measured = ansatz.assign_parameters(best.x)
-        measured.measure_all()
-        job = sampler.run([pm.run(measured)], shots=shots)
+        # Sample the same circuit once more at the best angles.
+        job = sampler.run([(circuit, best.x)], shots=shots)
         counts = wait(job, "final sampling")[0].data.meas.get_counts()
-        if track_samples:
-            # The main results are already in hand, so a failure here must
-            # not throw them away.
-            try:
-                Q, offset = scaled_qubo(dist, flows)
-                circuit = add_measurements(isa, ansatz.num_qubits)
-                for s, thetas in enumerate(theta_history):
-                    print(f"  sampling the {len(thetas)} steps of start {s}")
-                    label = f"start {s}, step samples"
-                    best_samples.append(
-                        sample_steps(
-                            sampler, circuit, thetas, Q, offset, shots, label, wait
-                        )
-                    )
-            except Exception as exc:
-                best_samples = []
-                print(f"  could not sample the steps, skipping: {exc!r}")
     finally:
         if session is not None:
             session.close()
@@ -360,10 +324,10 @@ def run(
         "shots": shots,
         "seconds": time.perf_counter() - t0,
         "theta": best.x.tolist(),
+        "energy_source": "sampler",  # older files used the Estimator
         "history": history,
         "theta_history": theta_history,
+        "best_samples": best_samples,
         "counts": counts,
     }
-    if best_samples:
-        data["best_samples"] = best_samples
     return data

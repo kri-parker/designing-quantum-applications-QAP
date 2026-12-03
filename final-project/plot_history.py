@@ -7,10 +7,12 @@ Draws one line per optimizer restart and marks two energies:
 - the global minimum of H_C over every bitstring, valid or not
 - the worst valid energy, which is the most expensive valid assignment
 
-If the run used main.py --track_samples, a second panel shows the
-lowest-energy bitstring sampled at each step: filled if it is a valid
-assignment, hollow if it is not. Those samples are taken after the run, at
-the angles of each step, so they are not the shots behind the average.
+If the file has per-step samples, a second panel shows the lowest-energy
+bitstring sampled at each step: filled if it is a valid assignment, hollow
+if it is not. Runs that measure energy with the Sampler (the current code)
+take these from the same shots as the average. Older runs made with
+--track_samples sampled each step again after the run, so there they are
+separate shots.
 
 Both energies are computed from the flows and distances in the results file,
 scaled the same way as ops.build_hamiltonian, so they line up with the
@@ -221,8 +223,13 @@ def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
         hits = sum(r["energy"] <= low + 1e-6 for r in steps)
         print(f"{'Best sample valid:':<22}{valid} of {len(steps)} steps")
         print(f"{low_name + ' sampled:':<22}{hits} of {len(steps)} steps")
+        if all("valid_fraction" in r for r in steps):
+            any_valid = sum(r["valid_fraction"] > 0 for r in steps)
+            shares = [r["valid_fraction"] for r in steps]
+            print(f"{'Any valid sample:':<22}{any_valid} of {len(steps)} steps")
+            print(f"{'Valid share of shots:':<22}{np.mean(shares):.4%} on average")
     else:
-        print("No per-step samples in this file (run main.py with --track_samples)")
+        print("No per-step samples in this file (it predates sample tracking)")
     print(f"Saved {out}")
 
 
