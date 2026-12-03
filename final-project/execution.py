@@ -207,6 +207,13 @@ def add_measurements(isa, n_qubits: int):
     Measuring the transpiled circuit, instead of transpiling again, keeps the
     same physical qubits and gates that the energies were measured on.
 
+    The copy's global phase is set to 0. Transpiling leaves it as a long,
+    unsimplified formula of the angles, with a term for almost every gate
+    it rewrote. That formula is sent with every job: writing it for n = 5
+    overflowed Python's stack, and IBM's server failed to parse it (error
+    3211, circuit deserialization error). A global phase multiplies the
+    whole state by one number, so it never changes measurement results.
+
     Args:
         isa: Transpiled circuit without measurements.
         n_qubits: Number of qubits before transpiling.
@@ -219,6 +226,7 @@ def add_measurements(isa, n_qubits: int):
     else:
         physical = isa.layout.final_index_layout(filter_ancillas=True)
     measured = isa.copy()
+    measured.global_phase = 0
     meas = ClassicalRegister(n_qubits, "meas")
     measured.add_register(meas)
     measured.barrier()

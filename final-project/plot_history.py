@@ -20,10 +20,27 @@ penalty), so they line up with the history. They are not the costs from
 total_cost: for a valid assignment, cost = energy * max(dist) * max(flow).
 The global minimum checks every bitstring, so above ops.MAX_EXACT_QUBITS
 qubits the best valid energy is marked instead.
+
+With --random-baseline, dotted lines show what coin flips would score, so
+a curve that sits on them carries no signal from the circuit:
+
+- top panel: the average energy of uniformly random bitstrings, and, for
+  runs on real hardware, of random bits with the same chance of a 1 on each
+  qubit as the final counts. Hardware tends to read 0 more often, so the
+  second line is the fairer bar there. On a simulator there is no such
+  lean: the final counts' P(1) comes from the optimized state itself, so
+  that line would hide real progress and is left out. Both are exact: H_C
+  has only Z terms, and <Z> = 1 - 2 P(1) for an independent bit.
+- bottom panel: the median best of ``shots`` uniformly random bitstrings,
+  the best sample a step would find by chance, and on hardware the same
+  for bits with the final counts' lean. The lean alone can improve the best
+  sample (one-hot answers are mostly 0s), so on hardware a step only beats
+  chance if it sits below the second line.
 """
 
 import argparse
 import json
+import math
 from pathlib import Path
 
 import matplotlib
@@ -31,6 +48,7 @@ import matplotlib
 matplotlib.use("Agg")  # draw to a file
 import matplotlib.pyplot as plt
 import numpy as np
+from encoding import bits_from_key
 from generate_test_cases import all_costs
 from matplotlib.ticker import LogLocator, NullLocator
 from ops import MAX_EXACT_QUBITS, make_encoding, scale
@@ -67,6 +85,77 @@ def reference_energies(
     return problem.global_min(), worst_valid, True
 
 
+def is_simulator(backend: str) -> bool:
+    """Whether a backend name is a simulator, like aer_simulator,
+    qbraid:qbraid:sim:qir-sv or a fake_* IBM backend, rather than a QPU."""
+    name = backend.lower()
+    return "sim" in name or name.startswith("fake")
+
+
+def random_baseline(data: dict, draws: int = 200, seed: int = 0) -> dict:
+    """What random bitstrings would score on this run's problem.
+
+    Args:
+        data: Results file contents.
+        draws: Random sets of ``shots`` bitstrings used for the best-sample
+            median.
+        seed: Seed for those draws, so the plot is the same every time.
+
+    Returns:
+        "uniform": average energy of uniformly random bits.
+        "biased": average energy of independent bits with the final counts'
+            P(1) on each qubit, or None if the file has no counts or the
+            run was on a simulator.
+        "best_of": median lowest energy among ``shots`` uniform bitstrings.
+        "best_of_biased": the same with the final counts' P(1) on each
+            qubit, or None when "biased" is None.
+        "valid_fraction": share of uniform bitstrings that are valid.
+    """
+    problem = make_encoding(
+        data.get("encoding", "onehot"), data["dists"], data["flows"], data.get("penalty")
+    )
+    nq = problem.n_qubits
+    h = problem.hamiltonian()
+    # One row per Pauli term, True where it has a Z. Labels put qubit 0 last.
+    has_z = np.array([[c == "Z" for c in label[::-1]] for label in h.paulis.to_labels()])
+    coeffs = h.coeffs.real
+
+    def mean_energy(p_one: np.ndarray) -> float:
+        # Independent bits: <Z_a Z_b ...> = product of (1 - 2 P(1)).
+        z = np.where(has_z, 1 - 2 * p_one, 1.0)
+        return float(coeffs @ z.prod(axis=1))
+
+    rng = np.random.default_rng(seed)
+    shots = data["shots"]
+
+    def median_best(p_one: np.ndarray) -> float:
+        # Median over ``draws`` sets of the lowest energy among ``shots``
+        # independent bitstrings with this P(1) on each qubit.
+        return float(np.median([
+            problem.energies((rng.random((shots, nq)) < p_one).astype(float)).min()
+            for _ in range(draws)
+        ]))
+
+    uniform = np.full(nq, 0.5)
+    best_of = median_best(uniform)  # first, so it never depends on the counts
+    biased = best_of_biased = None
+    counts = data.get("counts")
+    if counts and not is_simulator(data["backend"]):
+        weights = np.array(list(counts.values()), dtype=float)
+        bits = np.array([[int(b) for b in bits_from_key(k)] for k in counts], dtype=float)
+        p_one = weights @ bits / weights.sum()
+        biased = mean_energy(p_one)
+        best_of_biased = median_best(p_one)
+
+    return {
+        "uniform": mean_energy(uniform),
+        "biased": biased,
+        "best_of": best_of,
+        "best_of_biased": best_of_biased,
+        "valid_fraction": math.factorial(problem.n) / 2**nq,
+    }
+
+
 def restart_styles(history: list[list[float]], best: int) -> list[dict]:
     """Line style of each restart, the same in both panels.
 
@@ -89,9 +178,22 @@ def restart_styles(history: list[list[float]], best: int) -> list[dict]:
 
 
 def finish_panel(
-    ax, energies: list[float], low: float, low_name: str, worst: float, log: bool
+    ax,
+    energies: list[float],
+    low: float,
+    low_name: str,
+    worst: float,
+    log: bool,
+    baselines: list[tuple[float, str]] = (),
 ) -> None:
-    """Mark the reference energies, then set the energy axis and the legend."""
+    """Mark the reference energies, then set the energy axis and the legend.
+
+    ``baselines`` are (energy, name) pairs drawn as dotted lines. They go in
+    the legend only, since they can sit right next to the other lines.
+    """
+    for (y, name), shade in zip(baselines, (INK, MUTED)):
+        ax.axhline(y, color=shade, lw=1.5, ls=":", zorder=1, label=f"{name}: {y:.2f}")
+    energies = [*energies, *(y for y, _ in baselines)]
     # The two energies can be close together, so their labels sit in the right
     # margin, one above its line and one below.
     for y, name, dash, va in [
@@ -143,9 +245,26 @@ def plot_samples(ax, samples: list[list[dict]], styles: list[dict]) -> None:
     ax.plot([], [], "o", ms=5, color=INK, mfc=SURFACE, label="Invalid")
 
 
-def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
-    """Draw the history with both reference energies and save it."""
+def plot(
+    data: dict, title: str, out: Path, log: bool = False, baseline: bool = False
+) -> None:
+    """Draw the history with both reference energies and save it.
+
+    With ``baseline``, also draw the random-bitstring energies from
+    ``random_baseline``.
+    """
     history, samples = data["history"], data.get("best_samples")
+    rand = random_baseline(data) if baseline else None
+    top_lines, bottom_lines = [], []
+    if rand:
+        top_lines.append((rand["uniform"], "Random bits"))
+        if rand["biased"] is not None:
+            top_lines.append((rand["biased"], "Random bits, final P(1) per qubit"))
+        bottom_lines.append((rand["best_of"], f"Random best of {data['shots']}"))
+        if rand["best_of_biased"] is not None:
+            bottom_lines.append(
+                (rand["best_of_biased"], f"Random best of {data['shots']}, final P(1) per qubit")
+            )
     low, worst, exact = reference_energies(
         data["dists"],
         data["flows"],
@@ -187,7 +306,9 @@ def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
     )
     ax.set_title(title, loc="left", color=INK)
     ax.set_ylabel(r"$\langle H_C \rangle$ (scaled cost + penalties)")
-    finish_panel(ax, [e for h in history for e in h], low, low_name, worst, log)
+    finish_panel(
+        ax, [e for h in history for e in h], low, low_name, worst, log, top_lines
+    )
 
     if samples:
         ax = axes[1, 0]
@@ -195,7 +316,9 @@ def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
         ax.set_title("Best single sample at each step", loc="left", color=INK)
         ax.set_ylabel("Energy of that sample")
         steps = [r for records in samples for r in records]
-        finish_panel(ax, [r["energy"] for r in steps], low, low_name, worst, log)
+        finish_panel(
+            ax, [r["energy"] for r in steps], low, low_name, worst, log, bottom_lines
+        )
     ax.set_xlim(left=0.5)
     ax.set_xlabel("Energy evaluation")
     fig.savefig(out, dpi=150)
@@ -218,6 +341,14 @@ def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
             print(f"{'Valid share of shots:':<22}{np.mean(shares):.4%} on average")
     else:
         print("No per-step samples in this file (it predates sample tracking)")
+    if rand:
+        print(f"{'Random average:':<22}{rand['uniform']:.4f}")
+        if rand["biased"] is not None:
+            print(f"{'  same P(1) as final:':<22}{rand['biased']:.4f}")
+        print(f"{'Random best of shots:':<22}{rand['best_of']:.4f} (median)")
+        if rand["best_of_biased"] is not None:
+            print(f"{'  same P(1) as final:':<22}{rand['best_of_biased']:.4f} (median)")
+        print(f"{'Random valid share:':<22}{rand['valid_fraction']:.4%}")
     print(f"Saved {out}")
 
 
@@ -232,6 +363,12 @@ def main() -> None:
         help="Image to write (default: <results>_history.png beside the JSON).",
     )
     parser.add_argument("--log", action="store_true", help="Use a log energy axis.")
+    parser.add_argument(
+        "--random-baseline",
+        action="store_true",
+        help="Also mark what random bitstrings score, to show whether the "
+        "circuit beats coin flips.",
+    )
     args = parser.parse_args()
 
     try:
@@ -246,7 +383,7 @@ def main() -> None:
     try:
         encoding = data.get("encoding", "onehot")
         title = f"QAOA convergence: {args.results.stem} ({encoding} encoding)"
-        plot(data, title, out, args.log)
+        plot(data, title, out, args.log, args.random_baseline)
     except ValueError as exc:
         parser.error(str(exc))
 
