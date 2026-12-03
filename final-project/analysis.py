@@ -23,11 +23,12 @@ def rank_ans(data: dict) -> tuple[list[dict], float]:
     """
     dist = np.array(data["dists"])
     flow = np.array(data["flows"])
+    encoding = data.get("encoding", "onehot")  # older files are all one-hot
     shots = sum(data["counts"].values())
     ranked, p_invalid = [], 0.0
     for key, n in data["counts"].items():
         bits = bits_from_key(key)
-        assignment = decode_ans(bits, len(dist))
+        assignment = decode_ans(bits, len(dist), encoding)
         if assignment is None:
             p_invalid += n / shots
         else:
@@ -55,8 +56,8 @@ def print_ranking(
         top: Number of rows to print.
     """
     print(
-        f"\n{len(data['flows'])} facilities, {data['backend']}, "
-        f"{data['shots']} shots"
+        f"\n{len(data['flows'])} facilities, {data.get('encoding', 'onehot')} "
+        f"encoding, {data['backend']}, {data['shots']} shots"
     )
     print(f"Invalid samples: {p_invalid:.2%}")
     print(f"Distinct valid assignments sampled: {len(ranked)}\n")

@@ -15,10 +15,11 @@ take these from the same shots as the average. Older runs made with
 separate shots.
 
 Both energies are computed from the flows and distances in the results file,
-scaled the same way as ops.build_hamiltonian, so they line up with the
-history. They are not the costs from total_cost: for a valid assignment,
-cost = energy * max(dist) * max(flow). This assumes the run used
-ops.default_penalty.
+with the run's encoding and penalty (older files: one-hot and the default
+penalty), so they line up with the history. They are not the costs from
+total_cost: for a valid assignment, cost = energy * max(dist) * max(flow).
+The global minimum checks every bitstring, so above ops.MAX_EXACT_QUBITS
+qubits the best valid energy is marked instead.
 """
 
 import argparse
@@ -32,56 +33,38 @@ import matplotlib.pyplot as plt
 import numpy as np
 from generate_test_cases import all_costs
 from matplotlib.ticker import LogLocator, NullLocator
-from ops import scaled_qubo
+from ops import MAX_EXACT_QUBITS, make_encoding, scale
 
 COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]  # color-blind-safe order
 INK, MUTED, GRID, SURFACE = "#0b0b0b", "#b4b2ab", "#e6e5e1", "#fcfcfb"
-MAX_EXACT_QUBITS = 25  # every bitstring up to n = 5; n = 6 would be 2^36
 
 
-def global_min(Q: np.ndarray, offset: float) -> float:
-    """Lowest x^T Q x + offset over all 2^N bitstrings.
-
-    Splits the bits into two halves, x = (l, r), so the energy is
-    E(l) + E(r) + l^T C r and each block of it is one matrix product.
-    """
-    a = len(Q) // 2
-
-    def half(q_block):
-        size = len(q_block)
-        x = ((np.arange(2**size)[:, None] >> np.arange(size)) & 1).astype(float)
-        return x, np.sum((x @ q_block) * x, axis=1)
-
-    left, e_left = half(Q[:a, :a])
-    right, e_right = half(Q[a:, a:])
-    cross = left @ (Q[:a, a:] + Q[a:, :a].T)
-    best = np.inf
-    for s in range(0, len(left), 256):  # in blocks, to limit memory
-        block = e_left[s : s + 256, None] + e_right + cross[s : s + 256] @ right.T
-        best = min(best, block.min())
-    return float(best + offset)
-
-
-def reference_energies(dist, flow) -> tuple[float, float, bool]:
+def reference_energies(
+    dist, flow, encoding: str = "onehot", penalty: float | None = None
+) -> tuple[float, float, bool]:
     """Energies to mark on the plot.
+
+    Args:
+        dist: Distance matrix.
+        flow: Flow matrix.
+        encoding: "onehot" or "binary".
+        penalty: The run's penalty weight, or None for the default.
 
     Returns:
         (minimum, worst_valid, exact). ``exact`` is False when there are too
         many qubits to check every bitstring. The minimum is then only the
         best valid energy, and an invalid bitstring could be lower.
     """
-    dist = np.array(dist, dtype=float)
-    flow = np.array(flow, dtype=float)
-    dist, flow = dist / dist.max(), flow / flow.max()
+    problem = make_encoding(encoding, dist, flow, penalty)
 
     # The penalty is zero for a valid assignment, so its energy is its cost.
-    extremes = [(c.min(), c.max()) for _, c in all_costs(dist, flow)]
+    extremes = [(c.min(), c.max()) for _, c in all_costs(*scale(dist, flow))]
     best_valid = float(min(lo for lo, _ in extremes))
     worst_valid = float(max(hi for _, hi in extremes))
 
-    if flow.size > MAX_EXACT_QUBITS:
+    if problem.n_qubits > MAX_EXACT_QUBITS:
         return best_valid, worst_valid, False
-    return global_min(*scaled_qubo(dist, flow)), worst_valid, True
+    return problem.global_min(), worst_valid, True
 
 
 def restart_styles(history: list[list[float]], best: int) -> list[dict]:
@@ -163,7 +146,12 @@ def plot_samples(ax, samples: list[list[dict]], styles: list[dict]) -> None:
 def plot(data: dict, title: str, out: Path, log: bool = False) -> None:
     """Draw the history with both reference energies and save it."""
     history, samples = data["history"], data.get("best_samples")
-    low, worst, exact = reference_energies(data["dists"], data["flows"])
+    low, worst, exact = reference_energies(
+        data["dists"],
+        data["flows"],
+        data.get("encoding", "onehot"),  # older files are all one-hot
+        data.get("penalty"),  # older files used the default
+    )
     low_name = "Global min" if exact else "Best valid"
     best = min(range(len(history)), key=lambda k: min(history[k]))
     styles = restart_styles(history, best)
@@ -256,7 +244,9 @@ def main() -> None:
 
     out = args.out or args.results.with_name(f"{args.results.stem}_history.png")
     try:
-        plot(data, f"QAOA convergence: {args.results.stem}", out, args.log)
+        encoding = data.get("encoding", "onehot")
+        title = f"QAOA convergence: {args.results.stem} ({encoding} encoding)"
+        plot(data, title, out, args.log)
     except ValueError as exc:
         parser.error(str(exc))
 
