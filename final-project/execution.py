@@ -1,10 +1,11 @@
-"""Execution: build the QAOA loop and run the QAP.
+"""Execution: run QAOA on the QAP and collect the results.
 
 The variational loop:
 
     1. A classical optimizer (COBYLA) proposes the QAOA angles (beta, gamma).
     2. The Sampler measures the circuit, and the average energy <H> is
-       computed from those bitstrings with the QUBO.
+       computed from those bitstrings with the encoding's energy function
+       (the QUBO for one-hot, the HOBO for binary, see ops.py).
     3. The optimizer lowers <H> and goes back to step 1.
 
 H_C only has Z terms, so one set of measured bitstrings gives both the
@@ -27,7 +28,7 @@ from functools import partial
 
 import numpy as np
 from encoding import build_ansatz
-from ops import build_hamiltonian, scaled_qubo
+from ops import make_encoding
 from qiskit import ClassicalRegister
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit_aer import AerSimulator
@@ -127,14 +128,13 @@ def wait_for_result(job, label: str, backend=None, ping: float = 60):
         delay = ping
 
 
-def summarize_counts(counts: dict, Q: np.ndarray, offset: float):
+def summarize_counts(counts: dict, problem):
     """Average energy and best sample of one set of counts.
 
     Args:
         counts: Counts from the Sampler, with qubit 0 rightmost in each key.
-        Q: Scaled QUBO matrix, see ``ops.scaled_qubo``. Its energies equal
-            H_C's, so the average is the same <H> the Estimator would return.
-        offset: Constant term of the QUBO.
+        problem: The encoded QAP, from ``ops.make_encoding``. Its energies
+            equal H_C's, so the average is the <H> an Estimator would return.
 
     Returns:
         (average energy, record). The record has the lowest-energy sample's
@@ -143,15 +143,11 @@ def summarize_counts(counts: dict, Q: np.ndarray, offset: float):
     """
     keys = list(counts)
     weights = np.array([counts[k] for k in keys], dtype=float)
-    n_bits = len(Q)
     # One row of 0/1 per key, flipped so that column i is qubit i.
     raw = np.frombuffer("".join(keys).encode(), dtype=np.uint8)
-    x = (raw.reshape(len(keys), n_bits) - ord("0"))[:, ::-1].astype(float)
-    energies = np.sum((x @ Q) * x, axis=1) + offset
-
-    n = round(n_bits**0.5)
-    grid = x.reshape(len(keys), n, n)  # bit i * n + k is x[i, k]
-    valid = np.all(grid.sum(axis=2) == 1, axis=1) & np.all(grid.sum(axis=1) == 1, axis=1)
+    x = (raw.reshape(len(keys), problem.n_qubits) - ord("0"))[:, ::-1].astype(float)
+    energies = problem.energies(x)
+    valid = problem.valid(x)
 
     k = int(np.argmin(energies))
     record = {
@@ -166,8 +162,7 @@ def summarize_counts(counts: dict, Q: np.ndarray, offset: float):
 def run_qaoa(
     sampler,
     circuit,
-    Q,
-    offset,
+    problem,
     x0,
     shots: int,
     maxiter: int,
@@ -179,8 +174,7 @@ def run_qaoa(
     Args:
         sampler: Sampler primitive.
         circuit: Transpiled QAOA circuit with measurements, angles symbolic.
-        Q: Scaled QUBO matrix.
-        offset: Constant term of the QUBO.
+        problem: The encoded QAP, from ``ops.make_encoding``.
         x0: Starting angles (beta, gamma) in radians.
         shots: Shots per step.
         maxiter: Maximum optimizer iterations.
@@ -197,9 +191,7 @@ def run_qaoa(
         """Energy at the angles ``theta``, recorded with its samples."""
         job = sampler.run([(circuit, theta)], shots=shots)
         result = wait(job, f"{label}, step {len(history) + 1}")
-        energy, record = summarize_counts(
-            result[0].data.meas.get_counts(), Q, offset
-        )
+        energy, record = summarize_counts(result[0].data.meas.get_counts(), problem)
         history.append(energy)
         thetas.append([float(t) for t in theta])
         samples.append(record)
@@ -215,6 +207,13 @@ def add_measurements(isa, n_qubits: int):
     Measuring the transpiled circuit, instead of transpiling again, keeps the
     same physical qubits and gates that the energies were measured on.
 
+    The copy's global phase is set to 0. Transpiling leaves it as a long,
+    unsimplified formula of the angles, with a term for almost every gate
+    it rewrote. That formula is sent with every job: writing it for n = 5
+    overflowed Python's stack, and IBM's server failed to parse it (error
+    3211, circuit deserialization error). A global phase multiplies the
+    whole state by one number, so it never changes measurement results.
+
     Args:
         isa: Transpiled circuit without measurements.
         n_qubits: Number of qubits before transpiling.
@@ -227,11 +226,24 @@ def add_measurements(isa, n_qubits: int):
     else:
         physical = isa.layout.final_index_layout(filter_ancillas=True)
     measured = isa.copy()
+    measured.global_phase = 0
     meas = ClassicalRegister(n_qubits, "meas")
     measured.add_register(meas)
     measured.barrier()
     measured.measure(physical, meas)
     return measured
+
+
+def starting_angles(rng: np.random.Generator, reps: int) -> np.ndarray:
+    """Random starting angles for one restart.
+
+    QAOAAnsatz orders its angles beta_0..beta_(p-1), then gamma_0..gamma_(p-1).
+    A moderate beta (0 to pi/2) and a small gamma (0 to 0.5) is a common
+    starting point.
+    """
+    betas = rng.uniform(0, np.pi / 2, reps)
+    gammas = rng.uniform(0, 0.5, reps)
+    return np.concatenate([betas, gammas])
 
 
 def run(
@@ -244,12 +256,13 @@ def run(
     maxiter=150,
     seed=1,
     ping=60,
+    encoding="binary",
 ) -> dict:
     """Optimize the QAOA circuit, sample it, and return the results.
 
     Args:
         flows: Flow Matrix.
-        dist: Distance matrix, dist[a, b] = cost of going from city a to city b.
+        dist: Distance matrix, dist[a, b] = distance between locations a and b.
         backend_name: IBM backend name, or None for the Aer simulator.
         reps: Number of QAOA layers p.
         starts: Random restarts of the optimizer.
@@ -257,14 +270,15 @@ def run(
         maxiter: Maximum optimizer iterations per restart.
         seed: Seed for the random starting angles.
         ping: Seconds between job status lines on hardware.
+        encoding: "binary" or "onehot", see encoding.py.
 
     Returns:
         The problem, the settings, the energy, angles and sample record of
         every step of every restart, the best angles, and the final counts,
         as ``analysis.analyze`` expects.
     """
-    hamiltonian = build_hamiltonian(dist,flows)
-    Q, offset = scaled_qubo(dist, flows)  # the same energies as hamiltonian
+    problem = make_encoding(encoding, dist, flows)
+    hamiltonian = problem.hamiltonian()
     ansatz = build_ansatz(hamiltonian, reps)
     backend, sampler, session = get_primitives(backend_name)
     # Only hardware jobs have a queue to report on.
@@ -281,6 +295,10 @@ def run(
     isa = pm.run(ansatz)
     circuit = add_measurements(isa, ansatz.num_qubits)
     print(
+        f"{problem.name} encoding: {problem.n_qubits} qubits, "
+        f"{len(hamiltonian)} Pauli terms in H_C"
+    )
+    print(
         f"{isa.num_qubits} qubits, depth {isa.depth()}, "
         f"{isa.num_nonlocal_gates()} two-qubit gates on {backend.name}"
     )
@@ -290,14 +308,9 @@ def run(
     best, history, theta_history, best_samples = None, [], [], []
     try:
         for s in range(starts):
-            # QAOAAnsatz orders its parameters beta_0..beta_(p-1), then
-            # gamma_0..gamma_(p-1). Small gamma and moderate beta is a
-            # common starting point.
-            x0 = np.concatenate(
-                [rng.uniform(0, np.pi / 2, reps), rng.uniform(0, 0.5, reps)]
-            )
+            x0 = starting_angles(rng, reps)
             result, hist, thetas, samples = run_qaoa(
-                sampler, circuit, Q, offset, x0, shots, maxiter, f"start {s}", wait
+                sampler, circuit, problem, x0, shots, maxiter, f"start {s}", wait
             )
             valid_steps = sum(r["valid_fraction"] > 0 for r in samples)
             print(
@@ -307,12 +320,14 @@ def run(
             history.append(hist)
             theta_history.append(thetas)
             best_samples.append(samples)
-            if best is None or result.fun < best.fun:
+            if best is None or result.fun < best.fun:  # keep the lowest-energy restart
                 best = result
         # Sample the same circuit once more at the best angles.
         job = sampler.run([(circuit, best.x)], shots=shots)
         counts = wait(job, "final sampling")[0].data.meas.get_counts()
     finally:
+        # Close the session even if a job failed, so it stops holding the
+        # device for us.
         if session is not None:
             session.close()
 
@@ -324,7 +339,9 @@ def run(
         "shots": shots,
         "seconds": time.perf_counter() - t0,
         "theta": best.x.tolist(),
-        "energy_source": "sampler", 
+        "energy_source": "sampler",  # older files measured energy with the Estimator
+        "encoding": problem.name,
+        "penalty": problem.penalty,
         "history": history,
         "theta_history": theta_history,
         "best_samples": best_samples,

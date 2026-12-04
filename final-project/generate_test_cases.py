@@ -69,7 +69,7 @@ def solve(dist: np.ndarray, flow: np.ndarray) -> dict:
     """Exact optimum, how many assignments reach it, and the worst cost."""
     best, worst, count, best_perm = np.inf, -np.inf, 0, None
     for perms, costs in all_costs(dist, flow):
-        costs = np.round(costs, 6)
+        costs = np.round(costs, 6)  # so equal costs compare equal despite rounding
         lo = costs.min()
         if lo < best:
             best, count = lo, 0
@@ -91,7 +91,7 @@ def write_case(name: str, dist: np.ndarray, flow: np.ndarray, note: str) -> None
     case = {
         "description": note,
         "n": n,
-        "qubits": n * n,
+        "qubits": n * n,  # in the one-hot encoding; binary needs n * ceil(log2 n)
         "distances": dist.tolist(),
         "flows": flow.tolist(),
         "optimum": solve(dist, flow),
