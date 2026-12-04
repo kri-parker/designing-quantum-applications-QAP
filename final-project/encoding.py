@@ -1,5 +1,4 @@
-"""
-Encoding: how a bitstring holds an assignment, and the QAOA ansatz.
+"""Encoding: how a bitstring holds an assignment, and the QAOA ansatz.
 
 assignment[i] is the location of facility i. Two encodings are supported:
 
@@ -12,12 +11,15 @@ location as an m-bit number in qubits i * m to i * m + m - 1, lowest bit
 first. Every facility always has exactly one location, so a valid answer
 only needs every number to be below n and no two facilities to share one.
 The cost becomes a higher-order (HOBO) function of the bits, see ops.py.
+
+Bitstrings here are in qubit order, qubit 0 first. Qiskit's counts keys put
+qubit 0 last; ``bits_from_key`` converts them.
 """
+
 import math
 
 from qiskit.circuit.library import QAOAAnsatz
 from qiskit.quantum_info import SparsePauliOp
-import numpy as np
 
 ENCODINGS = ("binary", "onehot")
 
@@ -35,7 +37,7 @@ def bits_per_facility(n_facilities: int) -> int:
 
 
 def n_qubits(n_facilities: int, encoding: str = "onehot") -> int:
-    """Number of qubits needed to represent an answer.
+    """Number of qubits needed to represent an assignment.
 
     Args:
         n_facilities: Number of facilities n.
@@ -85,14 +87,15 @@ def decode_ans(
         if max(codes) >= n or len(set(codes)) != n:
             return None
         return codes
+
     if encoding != "onehot":
         raise ValueError(f"unknown encoding {encoding!r}")
-    x = [[int(bits[i * n + k]) for k in range(n)] for i in range(n)]
-    rows_ok = all(sum(row) == 1 for row in x)
-    cols_ok = all(sum(col) == 1 for col in zip(*x))
-    if not (rows_ok and cols_ok):
+    grid = [[int(bits[i * n + k]) for k in range(n)] for i in range(n)]
+    one_location_each = all(sum(row) == 1 for row in grid)
+    one_facility_each = all(sum(column) == 1 for column in zip(*grid))
+    if not (one_location_each and one_facility_each):
         return None
-    return [row.index(1) for row in x]
+    return [row.index(1) for row in grid]
 
 
 def total_cost(p: list[int], dist, flow) -> float:
@@ -100,23 +103,28 @@ def total_cost(p: list[int], dist, flow) -> float:
 
     Args:
         p: Assignment, p[i] = location of facility i.
-        dist: Distance matrix, dist[a, b] = Distance between location A and location B.
-        flow: Flow matrix, flow[a,b] = Flow between facilitiy A and facility B.
+        dist: Distance matrix, dist[a][b] = distance between locations a and b.
+        flow: Flow matrix, flow[i][j] = flow between facilities i and j.
 
     Returns:
-        The total cost.
+        sum over i, j of flow[i][j] * dist[p[i]][p[j]].
     """
-    return sum(flow[i][j] * dist[p[i]][p[j]] for i in range(len(p)) for j in range(len(p)))
+    n = len(p)
+    return sum(flow[i][j] * dist[p[i]][p[j]] for i in range(n) for j in range(n))
 
 
 def build_ansatz(cost: SparsePauliOp, reps: int = 2) -> QAOAAnsatz:
     """QAOA ansatz with one beta and one gamma per layer.
+
+    Each layer applies the cost Hamiltonian, then the X mixer. The circuit
+    starts from Hadamards on every qubit.
 
     Args:
         cost: Cost Hamiltonian H_C.
         reps: Number of QAOA layers p.
 
     Returns:
-        The QAOA circuit with 2 * reps symbolic angles.
+        The QAOA circuit with 2 * reps symbolic angles, ordered
+        beta_0..beta_(p-1), then gamma_0..gamma_(p-1).
     """
     return QAOAAnsatz(cost, reps=reps)

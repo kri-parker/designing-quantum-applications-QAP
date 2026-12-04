@@ -1,14 +1,16 @@
 """Ops: the energy function and cost Hamiltonian of the QAP.
 
-The problem: place n facilities at n locations so that the total
-flow[i, j] * dist[p(i), p(j)], over every ordered pair (i, j), is as small
-as possible. Flows and distances are divided by their largest value first,
-so energies are scaled costs: cost = energy * max(dist) * max(flow) for a
-valid assignment.
+The quadratic assignment problem (QAP): place n facilities at n locations,
+one facility per location, so that the total cost
 
-Two encodings (see encoding.py), each with penalties that make every
-invalid bitstring cost more than the best valid one, so the ground state of
-H_C is the cheapest assignment:
+    sum over every ordered pair (i, j) of  flow[i, j] * dist[p(i), p(j)]
+
+is as small as possible, where p(i) is the location of facility i. Flows and
+distances are divided by their largest value first, so energies are scaled
+costs: cost = energy * max(dist) * max(flow) for a valid assignment.
+
+Two encodings (see encoding.py), each with penalties that make invalid
+bitstrings cost more, so the ground state of H_C is the cheapest assignment:
 
 - One-hot: a QUBO, E(x) = x^T Q x + offset, turned into an Ising
   Hamiltonian with x_i = (1 - Z_i) / 2. Terms act on 1 or 2 qubits.
@@ -17,14 +19,15 @@ H_C is the cheapest assignment:
   penalty for numbers that are not a location. Each table becomes Z terms on
   that pair's 2 * ceil(log2 n) qubits through a Walsh-Hadamard transform.
 
-``make_encoding`` returns either one behind the same interface.
+``make_encoding`` returns either one behind the same interface:
+hamiltonian(), energies(x), valid(x) and global_min().
 """
 
+import itertools
 import json
 from collections import defaultdict
 from pathlib import Path
 
-import itertools
 import numpy as np
 from encoding import ENCODINGS, bits_per_facility
 from qiskit.quantum_info import SparsePauliOp
@@ -39,76 +42,105 @@ def load_problem(path: str | Path) -> tuple[np.ndarray, np.ndarray]:
         path: Path of the JSON file.
 
     Returns:
-        (distances, flows): distance and flow matricies
+        (distances, flows) as square float arrays.
 
     Raises:
-        ValueError: If the distance and flow matrices is not square with one row facility
-            or there are fewer than 3 facility.
+        ValueError: If either matrix is not square, or there are fewer than 3
+            facilities.
     """
     data = json.loads(Path(path).read_text())
-    distances, flows = np.array(data["distances"], dtype=float), np.array(data["flows"], dtype=float)
-    if flows.shape != (len(flows), len(flows)):
-        raise ValueError(
-            f"flows matrix must be sqaure"
-        )
-    if distances.shape != (len(distances), len(distances)):
-        raise ValueError(
-            f"distances matrix must be sqaure"
-        )
+    distances = np.array(data["distances"], dtype=float)
+    flows = np.array(data["flows"], dtype=float)
+    for name, matrix in (("flows", flows), ("distances", distances)):
+        if matrix.shape != (len(matrix), len(matrix)):
+            raise ValueError(f"{name} matrix must be square")
     if len(distances) < 3:
         raise ValueError("need at least 3 facilities")
     return distances, flows
 
 
-def var(city: int, pos: int, n: int) -> int:
-    """Qubit index of the bit x[city, pos].
+def scale(dist, flow) -> tuple[np.ndarray, np.ndarray]:
+    """Divide distances and flows by their largest value.
 
-    Args:
-        city: City, 1 to n .
-        pos: Step of the tour, 1 to n .
-        n: Number of cities.
-
-    Returns:
-        The qubit index.
+    That only rescales every cost by the same factor, so the cheapest
+    assignment stays the same, but it keeps the QAOA angles in a sensible
+    range whatever units the input uses.
     """
-    return (city - 1) * (n - 1) + (pos - 1)
+    dist = np.asarray(dist, dtype=float)
+    flow = np.asarray(flow, dtype=float)
+    return dist / dist.max(), flow / flow.max()
 
 
-def QAP_qubo(dist: np.ndarray,flow: np.ndarray, penalty: float) -> tuple[np.ndarray, float]:
-    """QUBO matrix of the QAP.
+def all_bitstrings(n_bits: int, block: int = 1 << 18):
+    """Every bitstring of ``n_bits`` bits, as 0/1 rows in blocks, qubit 0 first."""
+    for start in range(0, 2**n_bits, block):
+        index = np.arange(start, min(start + block, 2**n_bits))
+        yield ((index[:, None] >> np.arange(n_bits)) & 1).astype(float)
 
-    Total cost: sum d(a,b)*flow(a,b) for facility at location a and b
 
-    Penalty: for each city, A * (1 - sum_t x[c,t])^2 is zero only if the city
-    is visited exactly once. For each step, A * (1 - sum_c x[c,t])^2 is zero
-    only if exactly one city is there.
+# ---------------------------------------------------------------------------
+# One-hot encoding: a QUBO
+# ---------------------------------------------------------------------------
+
+
+def qap_qubo(dist: np.ndarray, flow: np.ndarray, penalty: float) -> tuple[np.ndarray, float]:
+    """QUBO of the QAP in the one-hot encoding.
+
+    Bit i * n + k is 1 when facility i is at location k (see encoding.py).
+
+    Cost: facility i at location k and facility j at location l add
+    flow[i, j] * dist[k, l].
+
+    Penalties: P * (sum of a row - 1)^2 for every facility, so it has exactly
+    one location, and P * (sum of a column - 1)^2 for every location, so it
+    holds exactly one facility. Since x^2 = x for a bit, each square expands
+    to -P on every bit in it, +2P on every pair of its bits, and +P as a
+    constant.
 
     Args:
-        dist: Cost matrix, dist[a, b] = cost of going from city a to city b.
-        penalty: Penalty weight A.
+        dist: Distance matrix.
+        flow: Flow matrix.
+        penalty: Penalty weight P.
 
     Returns:
-        (Q, offset) with Q upper triangular, so E(x) = x^T Q x + offset.
+        (Q, offset), so E(x) = x^T Q x + offset. Q is not triangular: a pair
+        of bits (a, b) appears in both Q[a, b] and Q[b, a]. ``fold_upper``
+        moves it into the upper triangle, which ``qubo_to_ising`` expects.
     """
     n = len(flow)
-    v = lambda i, k: i * n + k          # flatten (facility, location) -> index
+
+    def index(facility: int, location: int) -> int:
+        return facility * n + location
+
     Q = np.zeros((n * n, n * n))
 
-    # Objective: flow * distance
+    # Cost of every pair of placements.
     for i, j, k, l in itertools.product(range(n), repeat=4):
         if i != j and k != l:
-            Q[v(i, k), v(j, l)] += flow[i][j] * dist[k][l]
+            Q[index(i, k), index(j, l)] += flow[i, j] * dist[k, l]
 
-    # Penalties: one location per facility, one facility per location
+    # Penalties. Each pair gets +P here twice, once as Q[a, b] and once as
+    # Q[b, a], which adds up to the +2P of the expansion.
     for i in range(n):
         for k in range(n):
-            Q[v(i, k), v(i, k)] -= 2 * penalty          # -P from the row, -P from the column
-            for m in range(n):
-                if m != k:
-                    Q[v(i, k), v(i, m)] += penalty      # same facility, two locations
-                if m != i:
-                    Q[v(i, k), v(m, k)] += penalty      # same location, two facilities
-    return Q, 2*n*penalty
+            Q[index(i, k), index(i, k)] -= 2 * penalty  # -P from its row, -P from its column
+            for other in range(n):
+                if other != k:  # same facility at two locations
+                    Q[index(i, k), index(i, other)] += penalty
+                if other != i:  # two facilities at the same location
+                    Q[index(i, k), index(other, k)] += penalty
+
+    offset = 2 * n * penalty  # the +P constant of each of the 2n squares
+    return Q, offset
+
+
+def fold_upper(Q: np.ndarray) -> np.ndarray:
+    """Move every entry below the diagonal to its mirror above it.
+
+    x^T Q x stays the same, since Q[a, b] and Q[b, a] multiply the same pair
+    of bits.
+    """
+    return np.triu(Q) + np.triu(Q.T, 1)
 
 
 def qubo_to_ising(Q: np.ndarray, offset: float) -> SparsePauliOp:
@@ -153,88 +185,81 @@ def _z_label(n: int, *qubits: int) -> str:
     label = ["I"] * n
     for q in qubits:
         label[q] = "Z"
-    # Qiskit labels put qubit 0 on the right, so reverse.
-    return "".join(reversed(label))
+    return "".join(reversed(label))  # Qiskit labels put qubit 0 on the right
 
 
-def default_penalty(dist: np.ndarray, flow : np.ndarray) -> float:
-    """Penalty weight large enough that breaking a rule never pays.
+def default_penalty(dist: np.ndarray, flow: np.ndarray) -> float:
+    """Default one-hot penalty: twice the largest flow times the largest distance.
 
-    Args:
-        dist: Cost matrix.
-
-    Returns:
-        Twice the longest leg.
+    After ``scale`` both maxima are 1, so this is 2.
     """
     return 2 * float(dist.max()) * float(flow.max())
 
 
-def scaled_qubo(
-    dist: np.ndarray, flow: np.ndarray, penalty: float | None = None
-) -> tuple[np.ndarray, float]:
-    """QUBO of the scaled problem, the one ``build_hamiltonian`` converts.
+class OneHotQAP:
+    """The QAP as a QUBO, n^2 qubits (see encoding.py).
 
-    Args:
-        dist: Distance matrix.
-        flow: Flow matrix.
-        penalty: Penalty weight for the scaled costs, or None for
-            ``default_penalty``.
-
-    Returns:
-        (Q, offset) with Q upper triangular, so E(x) = x^T Q x + offset.
+    Attributes:
+        name: "onehot".
+        n, n_qubits: Facilities and qubits.
+        penalty: Penalty weight, for the scaled costs.
+        Q, offset: The QUBO, with Q upper triangular.
     """
-    dist = np.asarray(dist) / np.max(dist)
-    flow = np.asarray(flow) / np.max(flow)
-    penalty = penalty if penalty is not None else default_penalty(dist,flow)
-    Q, offset = QAP_qubo(dist, flow, penalty)
-    return np.triu(Q) + np.triu(Q.T, 1), offset
+
+    name = "onehot"
+
+    def __init__(self, dist, flow, penalty: float | None = None):
+        dist, flow = scale(dist, flow)
+        self.n = len(flow)
+        self.n_qubits = self.n**2
+        if penalty is None:
+            penalty = default_penalty(dist, flow)
+        self.penalty = float(penalty)
+        Q, self.offset = qap_qubo(dist, flow, self.penalty)
+        self.Q = fold_upper(Q)
+
+    def hamiltonian(self) -> SparsePauliOp:
+        """Ising Hamiltonian H_C with the same energies as the QUBO."""
+        return qubo_to_ising(self.Q, self.offset)
+
+    def energies(self, x: np.ndarray) -> np.ndarray:
+        """Energy of each row of 0/1 bits, qubit 0 first."""
+        return np.sum((x @ self.Q) * x, axis=1) + self.offset
+
+    def valid(self, x: np.ndarray) -> np.ndarray:
+        """Whether each row of bits is a permutation matrix."""
+        grid = x.reshape(len(x), self.n, self.n)  # grid[row, facility, location]
+        one_location_each = np.all(grid.sum(axis=2) == 1, axis=1)
+        one_facility_each = np.all(grid.sum(axis=1) == 1, axis=1)
+        return one_location_each & one_facility_each
+
+    def global_min(self) -> float:
+        """Lowest energy over every bitstring, valid or not.
+
+        Splits the bits into two halves, x = (left, right), so that
+        E(x) = E(left) + E(right) + left^T C right. Each half has at most
+        2^13 bitstrings, and every combination is one matrix product.
+        """
+        Q, half = self.Q, len(self.Q) // 2
+
+        def bits_and_energies(q_block):
+            size = len(q_block)
+            x = ((np.arange(2**size)[:, None] >> np.arange(size)) & 1).astype(float)
+            return x, np.sum((x @ q_block) * x, axis=1)
+
+        left, e_left = bits_and_energies(Q[:half, :half])
+        right, e_right = bits_and_energies(Q[half:, half:])
+        cross = left @ (Q[:half, half:] + Q[half:, :half].T)
+        best = np.inf
+        for s in range(0, len(left), 256):  # 256 left halves at a time, to limit memory
+            block = e_left[s : s + 256, None] + e_right + cross[s : s + 256] @ right.T
+            best = min(best, block.min())
+        return float(best + self.offset)
 
 
-def build_hamiltonian(
-    dist: np.ndarray, flow: np.ndarray, penalty: float | None = None
-) -> SparsePauliOp:
-    """Cost Hamiltonian for a cost matrix.
-
-    Costs are divided by the longest leg first. That only rescales the
-    energies and leaves the ranking of tours unchanged, but it keeps the QAOA
-    angles in a sensible range whatever units the costs use.
-
-    Args:
-        dist: Cost matrix.
-        penalty: Penalty weight for the scaled costs, or None for
-            ``default_penalty``.
-
-    Returns:
-        The Ising Hamiltonian H_C.
-    """
-    return qubo_to_ising(*scaled_qubo(dist, flow, penalty))
-
-
-def qubo_energy(bits: str, dist: np.ndarray,flow: np.ndarray, penalty: float) -> float:
-    """Classical QUBO energy of a bitstring.
-
-    It equals the diagonal entry of H for the same bitstring when ``dist`` is
-    scaled the same way, which makes it a check on the Hamiltonian.
-
-    Args:
-        bits: Bitstring in qubit order.
-        dist: Distance matrix.
-        flow: Flow matrix
-        penalty: Penalty weight.
-
-    Returns:
-        The energy E(x).
-    """
-    x = np.array([int(b) for b in bits], dtype=float)
-    Q, offset = QAP_qubo(dist,flow, penalty)
-    return float(x @ Q @ x + offset)
-
-
-def scale(dist, flow) -> tuple[np.ndarray, np.ndarray]:
-    """Divide distances and flows by their largest value."""
-    dist = np.asarray(dist, dtype=float)
-    flow = np.asarray(flow, dtype=float)
-    return dist / dist.max(), flow / flow.max()
+# ---------------------------------------------------------------------------
+# Binary encoding: a HOBO
+# ---------------------------------------------------------------------------
 
 
 def walsh_hadamard(values: np.ndarray) -> np.ndarray:
@@ -251,71 +276,6 @@ def walsh_hadamard(values: np.ndarray) -> np.ndarray:
         a = a.reshape(-1)
         h *= 2
     return a
-
-
-def all_bitstrings(n_bits: int, block: int = 1 << 18):
-    """Every bitstring of ``n_bits`` bits, as 0/1 rows in blocks, qubit 0 first."""
-    for start in range(0, 2**n_bits, block):
-        index = np.arange(start, min(start + block, 2**n_bits))
-        yield ((index[:, None] >> np.arange(n_bits)) & 1).astype(float)
-
-
-class OneHotQAP:
-    """The QAP as a QUBO, n^2 qubits (see encoding.py).
-
-    Attributes:
-        name: "onehot".
-        n, n_qubits: Facilities and qubits.
-        penalty: Penalty weight, for the scaled costs.
-        Q, offset: The QUBO, upper triangular.
-    """
-
-    name = "onehot"
-
-    def __init__(self, dist, flow, penalty: float | None = None):
-        dist, flow = scale(dist, flow)
-        self.n = len(flow)
-        self.n_qubits = self.n**2
-        self.penalty = (
-            float(penalty) if penalty is not None else default_penalty(dist, flow)
-        )
-        self.Q, self.offset = scaled_qubo(dist, flow, self.penalty)
-
-    def hamiltonian(self) -> SparsePauliOp:
-        """Ising Hamiltonian H_C with the same energies as the QUBO."""
-        return qubo_to_ising(self.Q, self.offset)
-
-    def energies(self, x: np.ndarray) -> np.ndarray:
-        """Energy of each row of 0/1 bits, qubit 0 first."""
-        return np.sum((x @ self.Q) * x, axis=1) + self.offset
-
-    def valid(self, x: np.ndarray) -> np.ndarray:
-        """Whether each row of bits is a permutation matrix."""
-        grid = x.reshape(len(x), self.n, self.n)
-        rows = np.all(grid.sum(axis=2) == 1, axis=1)
-        return rows & np.all(grid.sum(axis=1) == 1, axis=1)
-
-    def global_min(self) -> float:
-        """Lowest energy over every bitstring, valid or not.
-
-        Splits the bits into two halves, x = (l, r), so the energy is
-        E(l) + E(r) + l^T C r and each block of it is one matrix product.
-        """
-        Q, a = self.Q, len(self.Q) // 2
-
-        def half(q_block):
-            size = len(q_block)
-            x = ((np.arange(2**size)[:, None] >> np.arange(size)) & 1).astype(float)
-            return x, np.sum((x @ q_block) * x, axis=1)
-
-        left, e_left = half(Q[:a, :a])
-        right, e_right = half(Q[a:, a:])
-        cross = left @ (Q[:a, a:] + Q[a:, :a].T)
-        best = np.inf
-        for s in range(0, len(left), 256):  # in blocks, to limit memory
-            block = e_left[s : s + 256, None] + e_right + cross[s : s + 256] @ right.T
-            best = min(best, block.min())
-        return float(best + self.offset)
 
 
 def default_binary_penalty(n: int) -> float:
@@ -346,6 +306,8 @@ class BinaryQAP:
         name: "binary".
         n, m, n_qubits: Facilities, bits per facility, and qubits.
         penalty: Penalty weight, for the scaled costs.
+        pair: The table of each pair of facilities, keyed by (i, j), i < j.
+        unused: Penalty for each location number of one facility.
     """
 
     name = "binary"
@@ -355,16 +317,17 @@ class BinaryQAP:
         self.n = n = len(flow)
         self.m = m = bits_per_facility(n)
         self.n_qubits = n * m
-        self.penalty = (
-            float(penalty) if penalty is not None else default_binary_penalty(n)
-        )
-        size = 2**m
+        if penalty is None:
+            penalty = default_binary_penalty(n)
+        self.penalty = float(penalty)
+
+        size = 2**m  # location numbers an m-bit register can hold
         padded = np.zeros((size, size))  # numbers >= n are not locations
         padded[:n, :n] = dist
         self.pair = {}
         for i, j in itertools.combinations(range(n), 2):
             table = flow[i, j] * padded + flow[j, i] * padded.T
-            table[np.diag_indices(size)] += self.penalty
+            table[np.diag_indices(size)] += self.penalty  # i and j share a number
             self.pair[i, j] = table
         self.unused = np.where(np.arange(size) >= n, self.penalty, 0.0)
 
@@ -375,7 +338,7 @@ class BinaryQAP:
     def codes(self, x: np.ndarray) -> np.ndarray:
         """Location number of every facility, one row per row of bits."""
         rows = x.reshape(len(x), self.n, self.m).astype(int)
-        return rows @ (1 << np.arange(self.m))
+        return rows @ (1 << np.arange(self.m))  # bit b is worth 2^b
 
     def energies(self, x: np.ndarray) -> np.ndarray:
         """Energy of each row of 0/1 bits, qubit 0 first."""
@@ -388,11 +351,13 @@ class BinaryQAP:
     def valid(self, x: np.ndarray) -> np.ndarray:
         """Whether each row holds n different location numbers below n."""
         c = np.sort(self.codes(x), axis=1)
-        return (c[:, -1] < self.n) & np.all(np.diff(c, axis=1) != 0, axis=1)
+        all_locations = c[:, -1] < self.n
+        all_different = np.all(np.diff(c, axis=1) != 0, axis=1)
+        return all_locations & all_different
 
     def hamiltonian(self) -> SparsePauliOp:
         """H_C as a sum of Z terms with the same energies as ``energies``."""
-        terms = defaultdict(float)
+        terms = defaultdict(float)  # qubits with a Z -> coefficient
 
         def add(table: np.ndarray, qubits: list[int]) -> None:
             # Bit b of the table's flat index is qubit qubits[b].
@@ -404,7 +369,8 @@ class BinaryQAP:
         for i in range(self.n):
             add(self.unused, self.qubits(i))
         for (i, j), table in self.pair.items():
-            # Flat index c_i + 2^m * c_j, so facility i holds the low bits.
+            # Transposed, so the flat index is c_i + 2^m * c_j: facility i
+            # holds the low bits.
             add(table.T, self.qubits(i) + self.qubits(j))
         return SparsePauliOp.from_sparse_list(
             [("Z" * len(q), list(q), c) for q, c in terms.items() if abs(c) > 1e-12],

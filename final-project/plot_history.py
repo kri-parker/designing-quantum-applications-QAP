@@ -156,6 +156,25 @@ def random_baseline(data: dict, draws: int = 200, seed: int = 0) -> dict:
     }
 
 
+def baseline_lines(
+    rand: dict, shots: int
+) -> tuple[list[tuple[float, str]], list[tuple[float, str]]]:
+    """Dotted (energy, name) lines for each panel, from ``random_baseline``.
+
+    Returns:
+        (top panel lines, bottom panel lines). The second line of each panel
+        is only there for hardware runs (see ``random_baseline``).
+    """
+    lean = "final P(1) per qubit"
+    top = [(rand["uniform"], "Random bits")]
+    bottom = [(rand["best_of"], f"Random best of {shots}")]
+    if rand["biased"] is not None:
+        top.append((rand["biased"], f"Random bits, {lean}"))
+    if rand["best_of_biased"] is not None:
+        bottom.append((rand["best_of_biased"], f"Random best of {shots}, {lean}"))
+    return top, bottom
+
+
 def restart_styles(history: list[list[float]], best: int) -> list[dict]:
     """Line style of each restart, the same in both panels.
 
@@ -255,16 +274,7 @@ def plot(
     """
     history, samples = data["history"], data.get("best_samples")
     rand = random_baseline(data) if baseline else None
-    top_lines, bottom_lines = [], []
-    if rand:
-        top_lines.append((rand["uniform"], "Random bits"))
-        if rand["biased"] is not None:
-            top_lines.append((rand["biased"], "Random bits, final P(1) per qubit"))
-        bottom_lines.append((rand["best_of"], f"Random best of {data['shots']}"))
-        if rand["best_of_biased"] is not None:
-            bottom_lines.append(
-                (rand["best_of_biased"], f"Random best of {data['shots']}, final P(1) per qubit")
-            )
+    top_lines, bottom_lines = baseline_lines(rand, data["shots"]) if rand else ([], [])
     low, worst, exact = reference_energies(
         data["dists"],
         data["flows"],
@@ -310,12 +320,12 @@ def plot(
         ax, [e for h in history for e in h], low, low_name, worst, log, top_lines
     )
 
+    steps = [r for records in samples for r in records] if samples else []
     if samples:
         ax = axes[1, 0]
         plot_samples(ax, samples, styles)
         ax.set_title("Best single sample at each step", loc="left", color=INK)
         ax.set_ylabel("Energy of that sample")
-        steps = [r for records in samples for r in records]
         finish_panel(
             ax, [r["energy"] for r in steps], low, low_name, worst, log, bottom_lines
         )
@@ -324,17 +334,41 @@ def plot(
     fig.savefig(out, dpi=150)
     plt.close(fig)
 
+    print_summary(low, low_name, exact, worst, reached, best, i, steps, rand)
+    print(f"Saved {out}")
+
+
+def print_summary(
+    low: float,
+    low_name: str,
+    exact: bool,
+    worst: float,
+    reached: float,
+    best: int,
+    i: int,
+    steps: list[dict],
+    rand: dict | None,
+) -> None:
+    """Print the numbers behind the plot.
+
+    Args:
+        low, low_name, exact, worst: From ``reference_energies``.
+        reached: Lowest average energy, reached by restart ``best`` at
+            evaluation ``i + 1``.
+        steps: Every per-step sample record, or [] if the file has none.
+        rand: From ``random_baseline``, or None.
+    """
     print(f"{low_name + ' energy:':<22}{low:.4f}")
     if not exact:
         print("  (too many qubits to check invalid bitstrings, which could be lower)")
     print(f"{'Worst valid energy:':<22}{worst:.4f}")
     print(f"{'Lowest average:':<22}{reached:.4f} (start {best}, evaluation {i + 1})")
-    if samples:
+    if steps:
         valid = sum(r["valid"] for r in steps)
         hits = sum(r["energy"] <= low + 1e-6 for r in steps)
         print(f"{'Best sample valid:':<22}{valid} of {len(steps)} steps")
         print(f"{low_name + ' sampled:':<22}{hits} of {len(steps)} steps")
-        if all("valid_fraction" in r for r in steps):
+        if all("valid_fraction" in r for r in steps):  # newer runs only
             any_valid = sum(r["valid_fraction"] > 0 for r in steps)
             shares = [r["valid_fraction"] for r in steps]
             print(f"{'Any valid sample:':<22}{any_valid} of {len(steps)} steps")
@@ -349,7 +383,6 @@ def plot(
         if rand["best_of_biased"] is not None:
             print(f"{'  same P(1) as final:':<22}{rand['best_of_biased']:.4f} (median)")
         print(f"{'Random valid share:':<22}{rand['valid_fraction']:.4%}")
-    print(f"Saved {out}")
 
 
 def main() -> None:

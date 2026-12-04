@@ -1,4 +1,4 @@
-"""Execution: build the QAOA loop and run the QAP.
+"""Execution: run QAOA on the QAP and collect the results.
 
 The variational loop:
 
@@ -234,6 +234,18 @@ def add_measurements(isa, n_qubits: int):
     return measured
 
 
+def starting_angles(rng: np.random.Generator, reps: int) -> np.ndarray:
+    """Random starting angles for one restart.
+
+    QAOAAnsatz orders its angles beta_0..beta_(p-1), then gamma_0..gamma_(p-1).
+    A moderate beta (0 to pi/2) and a small gamma (0 to 0.5) is a common
+    starting point.
+    """
+    betas = rng.uniform(0, np.pi / 2, reps)
+    gammas = rng.uniform(0, 0.5, reps)
+    return np.concatenate([betas, gammas])
+
+
 def run(
     flows,
     dist,
@@ -296,12 +308,7 @@ def run(
     best, history, theta_history, best_samples = None, [], [], []
     try:
         for s in range(starts):
-            # QAOAAnsatz orders its parameters beta_0..beta_(p-1), then
-            # gamma_0..gamma_(p-1). Small gamma and moderate beta is a
-            # common starting point.
-            x0 = np.concatenate(
-                [rng.uniform(0, np.pi / 2, reps), rng.uniform(0, 0.5, reps)]
-            )
+            x0 = starting_angles(rng, reps)
             result, hist, thetas, samples = run_qaoa(
                 sampler, circuit, problem, x0, shots, maxiter, f"start {s}", wait
             )
@@ -313,12 +320,14 @@ def run(
             history.append(hist)
             theta_history.append(thetas)
             best_samples.append(samples)
-            if best is None or result.fun < best.fun:
+            if best is None or result.fun < best.fun:  # keep the lowest-energy restart
                 best = result
         # Sample the same circuit once more at the best angles.
         job = sampler.run([(circuit, best.x)], shots=shots)
         counts = wait(job, "final sampling")[0].data.meas.get_counts()
     finally:
+        # Close the session even if a job failed, so it stops holding the
+        # device for us.
         if session is not None:
             session.close()
 
@@ -330,7 +339,7 @@ def run(
         "shots": shots,
         "seconds": time.perf_counter() - t0,
         "theta": best.x.tolist(),
-        "energy_source": "sampler",
+        "energy_source": "sampler",  # older files measured energy with the Estimator
         "encoding": problem.name,
         "penalty": problem.penalty,
         "history": history,

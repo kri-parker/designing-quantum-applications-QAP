@@ -1,11 +1,12 @@
-"""Entry point for the QAP
+"""Solve a quadratic assignment problem (QAP) with QAOA.
 
     python final-project/main.py input.json --backend=ibm_xxx
 
-The input is a JSON file with distances and flows (see example).
- The script runs QAOA to find a cheap solutions that is valid.
-It saves the results to results/ and prints the valid assignments from the
-final sampling, ranked by cost. To plot a run, use plot_history.py.
+The input is a JSON file with "distances" and "flows" matrices (see
+example_input.json). The script runs QAOA to find a cheap valid assignment
+of facilities to locations, saves the results to results/, and prints the
+valid assignments from the final sampling, ranked by cost. To plot a run,
+use plot_history.py.
 
 --encoding picks how a bitstring holds an assignment (see encoding.py):
 binary (the default) uses n * ceil(log2 n) qubits, onehot uses n^2.
@@ -30,7 +31,7 @@ from execution import run
 from ops import load_problem
 
 RESULTS = Path(__file__).parent / "results"
-MAX_SIM_QUBITS = 22
+MAX_SIM_QUBITS = 22  # largest circuit the Aer simulator runs in reasonable time
 
 
 def brute_force(dist, flow, top: int = 10) -> list[tuple[list[int], float]]:
@@ -67,7 +68,7 @@ def main() -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument(
-        "input", type=Path, help="JSON file with 'flow' and 'distances'."
+        "input", type=Path, help="JSON file with 'distances' and 'flows'."
     )
     parser.add_argument(
         "--backend", help="IBM backend name (default: Aer simulator)."
@@ -85,10 +86,16 @@ def main() -> int:
         default=3,
         help="Random restarts of the optimizer.",
     )
-    parser.add_argument("--shots", type=int, default=4096)
-    parser.add_argument("--maxiter", type=int, default=150)
-    parser.add_argument("--seed", type=int, default=3)
-    parser.add_argument("--top", type=int, default=10, help="Combinations to list.")
+    parser.add_argument(
+        "--shots", type=int, default=4096, help="Shots per optimizer step."
+    )
+    parser.add_argument(
+        "--maxiter", type=int, default=150, help="Most optimizer steps per restart."
+    )
+    parser.add_argument(
+        "--seed", type=int, default=3, help="Seed for the random starting angles."
+    )
+    parser.add_argument("--top", type=int, default=10, help="Assignments to list.")
     parser.add_argument(
         "--ping",
         type=int,
@@ -127,14 +134,14 @@ def main() -> int:
     data = run(
         flow,
         dist,
-        args.backend,
-        args.reps,
-        args.starts,
-        args.shots,
-        args.maxiter,
-        args.seed,
-        args.ping,
-        args.encoding,
+        backend_name=args.backend,
+        reps=args.reps,
+        starts=args.starts,
+        shots=args.shots,
+        maxiter=args.maxiter,
+        seed=args.seed,
+        ping=args.ping,
+        encoding=args.encoding,
     )
 
     RESULTS.mkdir(exist_ok=True)
