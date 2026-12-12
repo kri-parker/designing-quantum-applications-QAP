@@ -4,8 +4,7 @@ The variational loop:
 
     1. A classical optimizer (COBYLA) proposes the QAOA angles (beta, gamma).
     2. The Sampler measures the circuit, and the average energy <H> is
-       computed from those bitstrings with the encoding's energy function
-       (the QUBO for one-hot, the HOBO for binary, see ops.py).
+       computed from those bitstrings with the QUBO (see ops.py).
     3. The optimizer lowers <H> and goes back to step 1.
 
 H_C only has Z terms, so one set of measured bitstrings gives both the
@@ -28,7 +27,7 @@ from functools import partial
 
 import numpy as np
 from encoding import build_ansatz
-from ops import make_encoding
+from ops import OneHotQAP
 from qiskit import ClassicalRegister
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit_aer import AerSimulator
@@ -133,7 +132,7 @@ def summarize_counts(counts: dict, problem):
 
     Args:
         counts: Counts from the Sampler, with qubit 0 rightmost in each key.
-        problem: The encoded QAP, from ``ops.make_encoding``. Its energies
+        problem: The encoded QAP, an ``ops.OneHotQAP``. Its energies
             equal H_C's, so the average is the <H> an Estimator would return.
 
     Returns:
@@ -174,7 +173,7 @@ def run_qaoa(
     Args:
         sampler: Sampler primitive.
         circuit: Transpiled QAOA circuit with measurements, angles symbolic.
-        problem: The encoded QAP, from ``ops.make_encoding``.
+        problem: The encoded QAP, an ``ops.OneHotQAP``.
         x0: Starting angles (beta, gamma) in radians.
         shots: Shots per step.
         maxiter: Maximum optimizer iterations.
@@ -256,7 +255,6 @@ def run(
     maxiter=150,
     seed=1,
     ping=60,
-    encoding="binary",
 ) -> dict:
     """Optimize the QAOA circuit, sample it, and return the results.
 
@@ -270,14 +268,13 @@ def run(
         maxiter: Maximum optimizer iterations per restart.
         seed: Seed for the random starting angles.
         ping: Seconds between job status lines on hardware.
-        encoding: "binary" or "onehot", see encoding.py.
 
     Returns:
         The problem, the settings, the energy, angles and sample record of
         every step of every restart, the best angles, and the final counts,
         as ``analysis.analyze`` expects.
     """
-    problem = make_encoding(encoding, dist, flows)
+    problem = OneHotQAP(dist, flows)
     hamiltonian = problem.hamiltonian()
     ansatz = build_ansatz(hamiltonian, reps)
     backend, sampler, session = get_primitives(backend_name)
@@ -295,7 +292,7 @@ def run(
     isa = pm.run(ansatz)
     circuit = add_measurements(isa, ansatz.num_qubits)
     print(
-        f"{problem.name} encoding: {problem.n_qubits} qubits, "
+        f"{problem.n_qubits} qubits, "
         f"{len(hamiltonian)} Pauli terms in H_C"
     )
     print(

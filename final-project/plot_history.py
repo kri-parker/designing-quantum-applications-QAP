@@ -15,9 +15,9 @@ take these from the same shots as the average. Older runs made with
 separate shots.
 
 Both energies are computed from the flows and distances in the results file,
-with the run's encoding and penalty (older files: one-hot and the default
-penalty), so they line up with the history. They are not the costs from
-total_cost: for a valid assignment, cost = energy * max(dist) * max(flow).
+with the run's penalty (older files: the default penalty), so they line up
+with the history. They are not the costs from total_cost: for a valid
+assignment, cost = energy * max(dist) * max(flow).
 The global minimum checks every bitstring, so above ops.MAX_EXACT_QUBITS
 qubits the best valid energy is marked instead.
 
@@ -51,21 +51,20 @@ import numpy as np
 from encoding import bits_from_key
 from generate_test_cases import all_costs
 from matplotlib.ticker import LogLocator, NullLocator
-from ops import MAX_EXACT_QUBITS, make_encoding, scale
+from ops import MAX_EXACT_QUBITS, OneHotQAP, scale
 
 COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100"]  # color-blind-safe order
 INK, MUTED, GRID, SURFACE = "#0b0b0b", "#b4b2ab", "#e6e5e1", "#fcfcfb"
 
 
 def reference_energies(
-    dist, flow, encoding: str = "onehot", penalty: float | None = None
+    dist, flow, penalty: float | None = None
 ) -> tuple[float, float, bool]:
     """Energies to mark on the plot.
 
     Args:
         dist: Distance matrix.
         flow: Flow matrix.
-        encoding: "onehot" or "binary".
         penalty: The run's penalty weight, or None for the default.
 
     Returns:
@@ -73,7 +72,7 @@ def reference_energies(
         many qubits to check every bitstring. The minimum is then only the
         best valid energy, and an invalid bitstring could be lower.
     """
-    problem = make_encoding(encoding, dist, flow, penalty)
+    problem = OneHotQAP(dist, flow, penalty)
 
     # The penalty is zero for a valid assignment, so its energy is its cost.
     extremes = [(c.min(), c.max()) for _, c in all_costs(*scale(dist, flow))]
@@ -111,9 +110,7 @@ def random_baseline(data: dict, draws: int = 200, seed: int = 0) -> dict:
             qubit, or None when "biased" is None.
         "valid_fraction": share of uniform bitstrings that are valid.
     """
-    problem = make_encoding(
-        data.get("encoding", "onehot"), data["dists"], data["flows"], data.get("penalty")
-    )
+    problem = OneHotQAP(data["dists"], data["flows"], data.get("penalty"))
     nq = problem.n_qubits
     h = problem.hamiltonian()
     # One row per Pauli term, True where it has a Z. Labels put qubit 0 last.
@@ -278,7 +275,6 @@ def plot(
     low, worst, exact = reference_energies(
         data["dists"],
         data["flows"],
-        data.get("encoding", "onehot"),  # older files are all one-hot
         data.get("penalty"),  # older files used the default
     )
     low_name = "Global min" if exact else "Best valid"
@@ -411,11 +407,15 @@ def main() -> None:
     missing = [k for k in ("history", "flows", "dists") if not data.get(k)]
     if missing:
         parser.error(f"{args.results} has no {', '.join(missing)}")
+    if data.get("encoding", "onehot") != "onehot":
+        parser.error(
+            f"{args.results} uses the {data['encoding']} encoding; "
+            "plot it from the feature/binary-hobo branch"
+        )
 
     out = args.out or args.results.with_name(f"{args.results.stem}_history.png")
     try:
-        encoding = data.get("encoding", "onehot")
-        title = f"QAOA convergence: {args.results.stem} ({encoding} encoding)"
+        title = f"QAOA convergence: {args.results.stem}"
         plot(data, title, out, args.log, args.random_baseline)
     except ValueError as exc:
         parser.error(str(exc))

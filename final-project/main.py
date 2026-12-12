@@ -8,12 +8,10 @@ of facilities to locations, saves the results to results/, and prints the
 valid assignments from the final sampling, ranked by cost. To plot a run,
 use plot_history.py.
 
---encoding picks how a bitstring holds an assignment (see encoding.py):
-binary (the default) uses n * ceil(log2 n) qubits, onehot uses n^2.
-Results are saved as results/<input>_<backend>_<encoding>.json.
+Results are saved as results/<input>_<backend>.json.
 
 Without --backend the circuit runs on the Aer simulator, which takes up to
-22 qubits: 7 facilities with binary, 4 with one-hot.
+22 qubits. An assignment needs n^2, so that is 4 facilities.
 
 With --brute_force, QAOA is skipped and every one of the n! assignments is
 checked classically, which gives the exact optimum to compare against.
@@ -26,7 +24,7 @@ import sys
 from pathlib import Path
 
 from analysis import analyze
-from encoding import ENCODINGS, n_qubits, total_cost
+from encoding import n_qubits, total_cost
 from execution import run
 from ops import load_problem
 
@@ -73,12 +71,6 @@ def main() -> int:
     parser.add_argument(
         "--backend", help="IBM backend name (default: Aer simulator)."
     )
-    parser.add_argument(
-        "--encoding",
-        choices=ENCODINGS,
-        default="binary",
-        help="How a bitstring holds an assignment (default: binary).",
-    )
     parser.add_argument("--reps", type=int, default=2, help="QAOA layers.")
     parser.add_argument(
         "--starts",
@@ -123,8 +115,8 @@ def main() -> int:
         brute_force(dist, flow, args.top)
         return 0
 
-    qubits = n_qubits(len(flow), args.encoding)
-    print(f"{len(flow)} facilities, {args.encoding} encoding, need {qubits} qubits")
+    qubits = n_qubits(len(flow))
+    print(f"{len(flow)} facilities, need {qubits} qubits")
     if args.backend is None and qubits > MAX_SIM_QUBITS:
         parser.error(
             f"{qubits} qubits is too many for the simulator; "
@@ -141,11 +133,10 @@ def main() -> int:
         maxiter=args.maxiter,
         seed=args.seed,
         ping=args.ping,
-        encoding=args.encoding,
     )
 
     RESULTS.mkdir(exist_ok=True)
-    stem = RESULTS / f"{args.input.stem}_{data['backend']}_{args.encoding}"
+    stem = RESULTS / f"{args.input.stem}_{data['backend']}"
     stem.with_suffix(".json").write_text(json.dumps(data, indent=2))
     analyze(data, args.top)
     return 0

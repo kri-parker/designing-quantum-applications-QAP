@@ -91,7 +91,7 @@ def write_case(name: str, dist: np.ndarray, flow: np.ndarray, note: str) -> None
     case = {
         "description": note,
         "n": n,
-        "qubits": n * n,  # in the one-hot encoding; binary needs n * ceil(log2 n)
+        "qubits": n * n,  # in the one-hot encoding
         "distances": dist.tolist(),
         "flows": flow.tolist(),
         "optimum": solve(dist, flow),
