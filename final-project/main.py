@@ -10,7 +10,10 @@ use plot_history.py.
 
 --encoding picks how a bitstring holds an assignment (see encoding.py):
 binary (the default) uses n * ceil(log2 n) qubits, onehot uses n^2.
-Results are saved as results/<input>_<backend>_<encoding>.json.
+Results are saved as results/<input>_<backend>_<encoding>.json, with
+_spsa added for --optimizer=spsa and _cvar<ALPHA> (e.g. _cvar0.1) for
+--cvar below 1. An earlier file is never overwritten:
+later runs get _2, _3, ... on the end.
 
 Without --backend the circuit runs on the Aer simulator, which takes up to
 22 qubits: 7 facilities with binary, 4 with one-hot.
@@ -27,7 +30,7 @@ from pathlib import Path
 
 from analysis import analyze
 from encoding import ENCODINGS, n_qubits, total_cost
-from execution import run
+from execution import OPTIMIZERS, run
 from ops import load_problem
 
 RESULTS = Path(__file__).parent / "results"
@@ -90,7 +93,37 @@ def main() -> int:
         "--shots", type=int, default=4096, help="Shots per optimizer step."
     )
     parser.add_argument(
-        "--maxiter", type=int, default=150, help="Most optimizer steps per restart."
+        "--maxiter", type=int, default=150, help="Most energy evaluations per restart."
+    )
+    parser.add_argument(
+        "--optimizer",
+        choices=OPTIMIZERS,
+        default="cobyla",
+        help="Classical optimizer (default: cobyla). spsa copes better with noise.",
+    )
+    parser.add_argument(
+        "--transpile_trials",
+        "--transpile-trials",
+        type=int,
+        default=5,
+        help="Transpiler seeds tried per synthesis method; the circuit with "
+        "the fewest two-qubit gates is used (default: 5).",
+    )
+    parser.add_argument(
+        "--truncate",
+        type=float,
+        default=0.0,
+        metavar="FRACTION",
+        help="Leave H_C terms smaller than FRACTION of the largest out of the "
+        "circuit, for fewer gates (e.g. 0.005). Energies stay exact (default: 0).",
+    )
+    parser.add_argument(
+        "--cvar",
+        type=float,
+        default=1.0,
+        metavar="ALPHA",
+        help="Minimize the average energy of the cheapest ALPHA of the shots "
+        "(CVaR), e.g. 0.1. 1 minimizes the plain average <H> (default: 1).",
     )
     parser.add_argument(
         "--seed", type=int, default=3, help="Seed for the random starting angles."
@@ -112,6 +145,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.ping < 1:
         parser.error("--ping must be at least 1 second")
+    if args.transpile_trials < 1:
+        parser.error("--transpile_trials must be at least 1")
+    if not 0 <= args.truncate < 1:
+        parser.error("--truncate must be at least 0 and below 1")
+    if not 0 < args.cvar <= 1:
+        parser.error("--cvar must be above 0 and at most 1")
 
     try:
         dist, flow = load_problem(args.input)
@@ -142,12 +181,26 @@ def main() -> int:
         seed=args.seed,
         ping=args.ping,
         encoding=args.encoding,
+        optimizer=args.optimizer,
+        transpile_trials=args.transpile_trials,
+        truncate_fraction=args.truncate,
+        cvar_alpha=args.cvar,
     )
 
     RESULTS.mkdir(exist_ok=True)
-    stem = RESULTS / f"{args.input.stem}_{data['backend']}_{args.encoding}"
-    stem.with_suffix(".json").write_text(json.dumps(data, indent=2))
+    name = f"{args.input.stem}_{data['backend']}_{args.encoding}"
+    if args.optimizer != "cobyla":
+        name += f"_{args.optimizer}"
+    if args.cvar < 1:
+        name += f"_cvar{args.cvar:g}"
+    path = RESULTS / f"{name}.json"
+    number = 2
+    while path.exists():  # never overwrite an earlier run: add _2, _3, ...
+        path = RESULTS / f"{name}_{number}.json"
+        number += 1
+    path.write_text(json.dumps(data, indent=2))
     analyze(data, args.top)
+    print(f"\nSaved {path}")
     return 0
 
 

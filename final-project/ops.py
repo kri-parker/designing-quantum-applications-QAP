@@ -382,6 +382,64 @@ class BinaryQAP:
         return float(min(self.energies(x).min() for x in all_bitstrings(self.n_qubits)))
 
 
+def truncate(hamiltonian: SparsePauliOp, fraction: float) -> SparsePauliOp:
+    """H_C without its small terms, for a shallower circuit.
+
+    Every term becomes gates in the cost layer, and a term on k qubits needs
+    about 2 * (k - 1) two-qubit gates before routing. Many terms of the
+    binary HOBO are tiny, so dropping them saves gates while changing the
+    energies only a little. The penalty terms are the largest, so the
+    cost-related terms go first: too large a fraction loses the cost.
+
+    Args:
+        hamiltonian: Z-only Hamiltonian.
+        fraction: Drop terms whose |coefficient| is below this fraction of
+            the largest one. 0 keeps every term.
+
+    Returns:
+        The Hamiltonian with only the kept terms (and the constant term).
+    """
+    coeffs = np.abs(hamiltonian.coeffs.real)
+    constant = ~hamiltonian.paulis.z.any(axis=1)
+    if fraction <= 0 or constant.all():
+        return hamiltonian
+    keep = constant | (coeffs >= fraction * coeffs[~constant].max())
+    return hamiltonian[keep]
+
+
+def diagonal(hamiltonian: SparsePauliOp) -> np.ndarray:
+    """Energy of every bitstring under a Z-only Hamiltonian.
+
+    Index x holds the energy of the bitstring with bit q of x on qubit q.
+    """
+    values = np.zeros(2**hamiltonian.num_qubits)
+    for z, coeff in zip(hamiltonian.paulis.z, hamiltonian.coeffs.real):
+        # A Z on each qubit in the mask; its energy is the WHT of the masks.
+        mask = sum(1 << int(q) for q in np.flatnonzero(z))
+        values[mask] += coeff
+    return walsh_hadamard(values)
+
+
+def optimum_rank(problem, hamiltonian: SparsePauliOp) -> int:
+    """Where the cheapest assignment ranks under a (truncated) Hamiltonian.
+
+    Checks every bitstring, so only use it for about 20 qubits or fewer.
+
+    Args:
+        problem: The encoded QAP, from ``make_encoding``.
+        hamiltonian: Z-only Hamiltonian on the same qubits.
+
+    Returns:
+        1 if the truly cheapest valid assignment is still the lowest-energy
+        valid one under ``hamiltonian``, 2 if one assignment beats it, etc.
+    """
+    x = np.concatenate(list(all_bitstrings(problem.n_qubits)))
+    valid = problem.valid(x)
+    exact = problem.energies(x)[valid]
+    approx = diagonal(hamiltonian)[valid]
+    return int((approx < approx[np.argmin(exact)] - 1e-9).sum()) + 1
+
+
 def make_encoding(name: str, dist, flow, penalty: float | None = None):
     """The QAP in the named encoding, scaled, with its default penalty.
 

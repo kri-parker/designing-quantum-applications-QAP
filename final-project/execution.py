@@ -2,11 +2,17 @@
 
 The variational loop:
 
-    1. A classical optimizer (COBYLA) proposes the QAOA angles (beta, gamma).
+    1. A classical optimizer (COBYLA or SPSA) proposes the QAOA angles (beta, gamma).
     2. The Sampler measures the circuit, and the average energy <H> is
        computed from those bitstrings with the encoding's energy function
        (the QUBO for one-hot, the HOBO for binary, see ops.py).
     3. The optimizer lowers <H> and goes back to step 1.
+
+With a CVaR alpha below 1 (Barkoutsos et al., Quantum 4, 256, 2020), the
+optimizer lowers the average of only the cheapest alpha of the shots
+instead. Only the best sample is kept in the end, so this rewards the
+circuit for making its best shots better and more likely, and the many
+penalized invalid shots no longer dominate the objective.
 
 H_C only has Z terms, so one set of measured bitstrings gives both the
 average energy and the individual samples. Each step also records its best
@@ -28,12 +34,73 @@ from functools import partial
 
 import numpy as np
 from encoding import build_ansatz
-from ops import make_encoding
+from ops import make_encoding, optimum_rank, truncate
 from qiskit import ClassicalRegister
+from qiskit.transpiler.passes.synthesis.high_level_synthesis import HLSConfig
 from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 from qiskit_aer import AerSimulator
 from qiskit_aer.primitives import SamplerV2 as AerSampler
-from scipy.optimize import minimize
+from scipy.optimize import OptimizeResult, minimize
+
+OPTIMIZERS = ("cobyla", "spsa")
+
+# Ways to turn the cost layer e^{-i gamma H_C} into gates. Every term of H_C
+# is a product of Zs, so they all commute and can go in any order. Rustiq
+# reorders them so neighbouring terms share CNOTs: on n = 5 binary it needs
+# about 44% fewer two-qubit gates when any two qubits can interact. On IBM's
+# heavy-hex layout the SWAPs added afterwards can undo that, so both are tried.
+SYNTHESIS = {
+    "default": None,
+    "rustiq": HLSConfig(
+        PauliEvolution=[("rustiq", {"preserve_order": False, "upto_phase": True})]
+    ),
+}
+
+
+def spsa(fun, x0, maxiter: int, rng, c: float = 0.1, first_step: float = 0.2,
+         calibration: int = 5) -> OptimizeResult:
+    """Minimize a noisy function with SPSA (simultaneous perturbation).
+
+    Each iteration nudges every angle by +c_k or -c_k at random, all at once,
+    and measures the energy on both sides. The difference gives a gradient
+    estimate for all angles from just 2 evaluations. The step sizes shrink on
+    Spall's standard schedule, so shot noise averages out over many steps.
+
+    maxiter counts energy evaluations, as COBYLA's does, so both optimizers
+    get the same QPU budget: 2 * calibration evaluations set the step size,
+    then each iteration uses 2, and 1 more measures the final angles.
+
+    Args:
+        fun: Function to minimize, here the measured energy <H>(theta).
+        x0: Starting angles.
+        maxiter: Most evaluations of ``fun``.
+        rng: numpy Generator for the random perturbation directions.
+        c: How far each angle is nudged in the first iteration, in radians.
+        first_step: Roughly how far the first iteration moves each angle.
+        calibration: Gradient estimates used to pick the step size.
+
+    Returns:
+        The final angles (x), their energy (fun) and counts, like ``minimize``.
+    """
+    alpha, gamma = 0.602, 0.101  # Spall's recommended decay exponents
+    x = np.asarray(x0, dtype=float).copy()
+
+    def gradient(x, ck):
+        """Estimate of the gradient at x from 2 evaluations."""
+        delta = rng.choice([-1.0, 1.0], size=x.size)
+        diff = fun(x + ck * delta) - fun(x - ck * delta)
+        return diff / (2 * ck) * delta  # dividing by +-1 is multiplying by it
+
+    iterations = max(0, (maxiter - 2 * calibration - 1) // 2)
+    A = 0.1 * iterations  # keeps the first few steps from being too large
+    # Pick a so that the first step moves each angle by about first_step.
+    g = np.mean([np.abs(gradient(x, c)).mean() for _ in range(calibration)])
+    a = first_step * (A + 1) ** alpha / max(g, 1e-10)
+
+    for k in range(iterations):
+        x = x - a / (k + 1 + A) ** alpha * gradient(x, c / (k + 1) ** gamma)
+    nfev = 2 * calibration + 2 * iterations + 1
+    return OptimizeResult(x=x, fun=fun(x), nfev=nfev, nit=iterations)
 
 
 def get_primitives(backend_name: str | None):
@@ -128,18 +195,39 @@ def wait_for_result(job, label: str, backend=None, ping: float = 60):
         delay = ping
 
 
-def summarize_counts(counts: dict, problem):
-    """Average energy and best sample of one set of counts.
+def cvar(energies: np.ndarray, weights: np.ndarray, alpha: float) -> float:
+    """Average energy of the lowest ``alpha`` fraction of the shots (CVaR).
+
+    The shots are sorted by energy and the cheapest alpha of them averaged.
+    If the cutoff falls inside a group of identical bitstrings, only the
+    needed share of that group counts. alpha = 1 is the plain average <H>.
+
+    Args:
+        energies: Energy of each distinct bitstring.
+        weights: How many shots gave each bitstring.
+        alpha: Fraction of shots to keep, 0 < alpha <= 1.
+    """
+    order = np.argsort(energies)
+    share = weights[order] / weights.sum()
+    before = np.cumsum(share) - share  # share of shots cheaper than each one
+    kept = np.clip(alpha - before, 0, share)  # how much of each falls under alpha
+    return float(kept @ energies[order] / alpha)
+
+
+def summarize_counts(counts: dict, problem, alpha: float = 1.0):
+    """Objective and best sample of one set of counts.
 
     Args:
         counts: Counts from the Sampler, with qubit 0 rightmost in each key.
         problem: The encoded QAP, from ``ops.make_encoding``. Its energies
             equal H_C's, so the average is the <H> an Estimator would return.
+        alpha: CVaR fraction. The objective is the average energy of the
+            lowest alpha of the shots; 1 gives the plain average <H>.
 
     Returns:
-        (average energy, record). The record has the lowest-energy sample's
-        bits in qubit order, its energy and whether it is valid, plus the
-        fraction of all shots that were valid assignments.
+        (objective, record). The record has the lowest-energy sample's bits
+        in qubit order, its energy and whether it is valid, the fraction of
+        all shots that were valid assignments, and the plain average <H>.
     """
     keys = list(counts)
     weights = np.array([counts[k] for k in keys], dtype=float)
@@ -155,8 +243,10 @@ def summarize_counts(counts: dict, problem):
         "energy": float(energies[k]),
         "valid": bool(valid[k]),
         "valid_fraction": float(weights[valid].sum() / weights.sum()),
+        # Kept even when optimizing CVaR, so runs can be compared on <H>.
+        "mean_energy": float(weights @ energies / weights.sum()),
     }
-    return float(weights @ energies / weights.sum()), record
+    return cvar(energies, weights, alpha), record
 
 
 def run_qaoa(
@@ -168,8 +258,11 @@ def run_qaoa(
     maxiter: int,
     label: str = "QAOA",
     wait=wait_for_result,
+    optimizer: str = "cobyla",
+    rng=None,
+    alpha: float = 1.0,
 ):
-    """Minimize <H>(theta) with COBYLA, measuring <H> with the Sampler.
+    """Minimize <H>(theta), or its CVaR, with COBYLA or SPSA using the Sampler.
 
     Args:
         sampler: Sampler primitive.
@@ -180,10 +273,13 @@ def run_qaoa(
         maxiter: Maximum optimizer iterations.
         label: Name of this restart, shown in the job status lines.
         wait: Called as ``wait(job, label)`` to get a job's result.
+        optimizer: "cobyla" or "spsa".
+        rng: numpy Generator for SPSA's random directions.
+        alpha: CVaR fraction, see ``summarize_counts``. 1 minimizes <H>.
 
     Returns:
-        (optimizer result, energy at each step, angles at each step, sample
-        record at each step from ``summarize_counts``).
+        (optimizer result, objective at each step, angles at each step,
+        sample record at each step from ``summarize_counts``).
     """
     history, thetas, samples = [], [], []
 
@@ -191,14 +287,51 @@ def run_qaoa(
         """Energy at the angles ``theta``, recorded with its samples."""
         job = sampler.run([(circuit, theta)], shots=shots)
         result = wait(job, f"{label}, step {len(history) + 1}")
-        energy, record = summarize_counts(result[0].data.meas.get_counts(), problem)
+        energy, record = summarize_counts(
+            result[0].data.meas.get_counts(), problem, alpha
+        )
         history.append(energy)
         thetas.append([float(t) for t in theta])
         samples.append(record)
         return energy
 
-    result = minimize(cost, x0, method="COBYLA", options={"maxiter": maxiter})
+    if optimizer == "spsa":
+        result = spsa(cost, x0, maxiter, rng)
+    else:
+        result = minimize(cost, x0, method="COBYLA", options={"maxiter": maxiter})
     return result, history, thetas, samples
+
+
+def transpile_best(ansatz, backend, trials: int = 5):
+    """Transpile several ways and keep the circuit with the fewest 2-qubit gates.
+
+    The transpiler places and routes qubits with random trials, so different
+    seeds give different circuits. Each synthesis method in SYNTHESIS is run
+    with seeds 0..trials-1. Two-qubit gates cause most of the errors on
+    hardware, so the fewest of those wins, and then the lowest depth.
+
+    Args:
+        ansatz: QAOA circuit with symbolic angles.
+        backend: Backend to transpile for.
+        trials: Seeds tried per synthesis method.
+
+    Returns:
+        (transpiled circuit, which synthesis method and seed produced it).
+    """
+    best, best_key, chosen = None, None, None
+    for name, hls in SYNTHESIS.items():
+        for seed in range(trials):
+            pm = generate_preset_pass_manager(
+                optimization_level=3,
+                backend=backend,
+                hls_config=hls,
+                seed_transpiler=seed,
+            )
+            isa = pm.run(ansatz)
+            key = (isa.num_nonlocal_gates(), isa.depth())
+            if best is None or key < best_key:
+                best, best_key, chosen = isa, key, f"{name} synthesis, seed {seed}"
+    return best, chosen
 
 
 def add_measurements(isa, n_qubits: int):
@@ -257,6 +390,10 @@ def run(
     seed=1,
     ping=60,
     encoding="binary",
+    optimizer="cobyla",
+    transpile_trials=5,
+    truncate_fraction=0.0,
+    cvar_alpha=1.0,
 ) -> dict:
     """Optimize the QAOA circuit, sample it, and return the results.
 
@@ -271,6 +408,13 @@ def run(
         seed: Seed for the random starting angles.
         ping: Seconds between job status lines on hardware.
         encoding: "binary" or "onehot", see encoding.py.
+        optimizer: "cobyla" or "spsa".
+        transpile_trials: Transpiler seeds tried per synthesis method.
+        truncate_fraction: Leave H_C terms smaller than this fraction of the
+            largest out of the circuit (see ``ops.truncate``). Energies are
+            still exact, so the optimizer minimizes the real cost.
+        cvar_alpha: Minimize the average of the cheapest cvar_alpha of the
+            shots (CVaR). 1 minimizes the plain average <H>.
 
     Returns:
         The problem, the settings, the energy, angles and sample record of
@@ -279,7 +423,9 @@ def run(
     """
     problem = make_encoding(encoding, dist, flows)
     hamiltonian = problem.hamiltonian()
-    ansatz = build_ansatz(hamiltonian, reps)
+    # The circuit may use a truncated H_C, but energies always use the exact one.
+    circuit_h = truncate(hamiltonian, truncate_fraction)
+    ansatz = build_ansatz(circuit_h, reps)
     backend, sampler, session = get_primitives(backend_name)
     # Only hardware jobs have a queue to report on.
     wait = partial(
@@ -288,33 +434,46 @@ def run(
         ping=ping,
     )
 
-    pm = generate_preset_pass_manager(backend=backend, optimization_level=3)
     # Transpile once: pick physical qubits and rewrite the gates into the
     # backend's native set. The angles stay symbolic, so this one circuit
     # serves every step of the loop and the final sampling.
-    isa = pm.run(ansatz)
+    isa, transpiled_with = transpile_best(ansatz, backend, transpile_trials)
     circuit = add_measurements(isa, ansatz.num_qubits)
     print(
         f"{problem.name} encoding: {problem.n_qubits} qubits, "
         f"{len(hamiltonian)} Pauli terms in H_C"
     )
+    if len(circuit_h) < len(hamiltonian):
+        message = f"circuit uses the {len(circuit_h)} terms >= {truncate_fraction:g} of the largest"
+        if problem.n_qubits <= 20:  # small enough to check every bitstring
+            rank = optimum_rank(problem, circuit_h)
+            message += (
+                ", the optimum is still its cheapest assignment" if rank == 1
+                else f"; WARNING: the optimum ranks #{rank} under it"
+            )
+        print(message)
     print(
         f"{isa.num_qubits} qubits, depth {isa.depth()}, "
-        f"{isa.num_nonlocal_gates()} two-qubit gates on {backend.name}"
+        f"{isa.num_nonlocal_gates()} two-qubit gates on {backend.name} "
+        f"({transpiled_with})"
     )
 
     rng = np.random.default_rng(seed)
+    # A separate generator, so the starting angles match COBYLA runs.
+    spsa_rng = np.random.default_rng([seed, 1])
+    objective = "<H>" if cvar_alpha == 1 else f"CVaR({cvar_alpha:g})"
     t0 = time.perf_counter()
     best, history, theta_history, best_samples = None, [], [], []
     try:
         for s in range(starts):
             x0 = starting_angles(rng, reps)
             result, hist, thetas, samples = run_qaoa(
-                sampler, circuit, problem, x0, shots, maxiter, f"start {s}", wait
+                sampler, circuit, problem, x0, shots, maxiter, f"start {s}", wait,
+                optimizer, spsa_rng, cvar_alpha,
             )
             valid_steps = sum(r["valid_fraction"] > 0 for r in samples)
             print(
-                f"  start {s}: best <H> = {min(hist):+.3f} "
+                f"  start {s}: best {objective} = {min(hist):+.3f} "
                 f"({len(hist)} evaluations, valid samples at {valid_steps})"
             )
             history.append(hist)
@@ -331,17 +490,42 @@ def run(
         if session is not None:
             session.close()
 
+    # Every optimizer step ran the circuit once, plus the final sampling.
+    circuits_run = sum(len(h) for h in history) + 1
     data = {
         "flows": np.asarray(flows).tolist(),
         "dists": np.asarray(dist).tolist(),
+        "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "backend": backend.name,
-        "reps": reps,
-        "shots": shots,
-        "seconds": time.perf_counter() - t0,
-        "theta": best.x.tolist(),
-        "energy_source": "sampler",  # older files measured energy with the Estimator
+        # Settings of this run.
         "encoding": problem.name,
         "penalty": problem.penalty,
+        "reps": reps,
+        "shots": shots,
+        "optimizer": optimizer,
+        # history holds the average of the cheapest cvar_alpha of each
+        # step's shots; 1 means the plain average <H>.
+        "cvar_alpha": cvar_alpha,
+        "starts": starts,
+        "maxiter": maxiter,
+        "seed": seed,
+        "transpile_trials": transpile_trials,
+        "truncate": truncate_fraction,
+        # The circuit that ran.
+        "qubits": problem.n_qubits,
+        "hamiltonian_terms": len(hamiltonian),
+        "circuit_terms": len(circuit_h),  # fewer than above if truncated
+        "transpiled_with": transpiled_with,
+        "two_qubit_gates": isa.num_nonlocal_gates(),
+        "depth": isa.depth(),
+        "gate_counts": dict(isa.count_ops()),  # every gate type, e.g. cz, rz, sx
+        # What it cost.
+        "circuits_run": circuits_run,
+        "total_shots": circuits_run * shots,
+        "seconds": time.perf_counter() - t0,
+        # Results.
+        "theta": best.x.tolist(),
+        "energy_source": "sampler",  # older files measured energy with the Estimator
         "history": history,
         "theta_history": theta_history,
         "best_samples": best_samples,

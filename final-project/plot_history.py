@@ -31,6 +31,9 @@ a curve that sits on them carries no signal from the circuit:
   lean: the final counts' P(1) comes from the optimized state itself, so
   that line would hide real progress and is left out. Both are exact: H_C
   has only Z terms, and <Z> = 1 - 2 P(1) for an independent bit.
+  For runs made with --cvar, dash-dotted lines also show the median CVaR
+  (average of the cheapest alpha) of ``shots`` random bitstrings, which is
+  what the top curve would score if the circuit were coin flips.
 - bottom panel: the median best of ``shots`` uniformly random bitstrings,
   the best sample a step would find by chance, and on hardware the same
   for bits with the final counts' lean. The lean alone can improve the best
@@ -49,6 +52,7 @@ matplotlib.use("Agg")  # draw to a file
 import matplotlib.pyplot as plt
 import numpy as np
 from encoding import bits_from_key
+from execution import cvar
 from generate_test_cases import all_costs
 from matplotlib.ticker import LogLocator, NullLocator
 from ops import MAX_EXACT_QUBITS, make_encoding, scale
@@ -109,6 +113,10 @@ def random_baseline(data: dict, draws: int = 200, seed: int = 0) -> dict:
         "best_of": median lowest energy among ``shots`` uniform bitstrings.
         "best_of_biased": the same with the final counts' P(1) on each
             qubit, or None when "biased" is None.
+        "alpha": the run's CVaR fraction (1 if it minimized <H>).
+        "cvar": median CVaR (average of the cheapest alpha) of ``shots``
+            uniform bitstrings, or None if alpha is 1.
+        "cvar_biased": the same with the final counts' P(1), or None.
         "valid_fraction": share of uniform bitstrings that are valid.
     """
     problem = make_encoding(
@@ -127,51 +135,69 @@ def random_baseline(data: dict, draws: int = 200, seed: int = 0) -> dict:
 
     rng = np.random.default_rng(seed)
     shots = data["shots"]
+    alpha = data.get("cvar_alpha", 1)  # older files minimized <H>
 
-    def median_best(p_one: np.ndarray) -> float:
-        # Median over ``draws`` sets of the lowest energy among ``shots``
-        # independent bitstrings with this P(1) on each qubit.
-        return float(np.median([
-            problem.energies((rng.random((shots, nq)) < p_one).astype(float)).min()
-            for _ in range(draws)
-        ]))
+    def median_draws(p_one: np.ndarray) -> tuple[float, float]:
+        # Draw ``draws`` sets of ``shots`` independent bitstrings with this
+        # P(1) on each qubit. Return the median of each set's lowest energy,
+        # and of each set's CVaR (the average of its cheapest alpha), which
+        # is what a CVaR step would score if the circuit were coin flips.
+        best, tail = [], []
+        for _ in range(draws):
+            e = problem.energies((rng.random((shots, nq)) < p_one).astype(float))
+            best.append(e.min())
+            tail.append(cvar(e, np.ones(shots), alpha))
+        return float(np.median(best)), float(np.median(tail))
 
     uniform = np.full(nq, 0.5)
-    best_of = median_best(uniform)  # first, so it never depends on the counts
-    biased = best_of_biased = None
+    best_of, tail = median_draws(uniform)  # first, so it never depends on the counts
+    biased = best_of_biased = tail_biased = None
     counts = data.get("counts")
     if counts and not is_simulator(data["backend"]):
         weights = np.array(list(counts.values()), dtype=float)
         bits = np.array([[int(b) for b in bits_from_key(k)] for k in counts], dtype=float)
         p_one = weights @ bits / weights.sum()
         biased = mean_energy(p_one)
-        best_of_biased = median_best(p_one)
+        best_of_biased, tail_biased = median_draws(p_one)
 
     return {
         "uniform": mean_energy(uniform),
         "biased": biased,
         "best_of": best_of,
         "best_of_biased": best_of_biased,
+        # Only for CVaR runs, where the history is a CVaR, not an average.
+        "alpha": alpha,
+        "cvar": tail if alpha < 1 else None,
+        "cvar_biased": tail_biased if alpha < 1 else None,
         "valid_fraction": math.factorial(problem.n) / 2**nq,
     }
 
 
-def baseline_lines(
-    rand: dict, shots: int
-) -> tuple[list[tuple[float, str]], list[tuple[float, str]]]:
-    """Dotted (energy, name) lines for each panel, from ``random_baseline``.
+def baseline_lines(rand: dict, shots: int) -> tuple[list[tuple], list[tuple]]:
+    """Baseline lines for each panel, from ``random_baseline``.
+
+    Each line is (energy, name, color, line style). Uniform random bits are
+    black, bits with the final counts' lean gray. Averages are dotted and
+    CVaRs dash-dotted.
 
     Returns:
-        (top panel lines, bottom panel lines). The second line of each panel
-        is only there for hardware runs (see ``random_baseline``).
+        (top panel lines, bottom panel lines). The lean lines are only there
+        for hardware runs, and the CVaR lines only for CVaR runs.
     """
     lean = "final P(1) per qubit"
-    top = [(rand["uniform"], "Random bits")]
-    bottom = [(rand["best_of"], f"Random best of {shots}")]
+    tail = f"Random CVaR({rand['alpha']:g}) of {shots}"
+    top = [(rand["uniform"], "Random bits", INK, ":")]
+    bottom = [(rand["best_of"], f"Random best of {shots}", INK, ":")]
     if rand["biased"] is not None:
-        top.append((rand["biased"], f"Random bits, {lean}"))
+        top.append((rand["biased"], f"Random bits, {lean}", MUTED, ":"))
+    if rand["cvar"] is not None:
+        top.append((rand["cvar"], tail, INK, "-."))
+    if rand["cvar_biased"] is not None:
+        top.append((rand["cvar_biased"], f"{tail}, {lean}", MUTED, "-."))
     if rand["best_of_biased"] is not None:
-        bottom.append((rand["best_of_biased"], f"Random best of {shots}, {lean}"))
+        bottom.append(
+            (rand["best_of_biased"], f"Random best of {shots}, {lean}", MUTED, ":")
+        )
     return top, bottom
 
 
@@ -203,16 +229,17 @@ def finish_panel(
     low_name: str,
     worst: float,
     log: bool,
-    baselines: list[tuple[float, str]] = (),
+    baselines: list[tuple] = (),
 ) -> None:
     """Mark the reference energies, then set the energy axis and the legend.
 
-    ``baselines`` are (energy, name) pairs drawn as dotted lines. They go in
-    the legend only, since they can sit right next to the other lines.
+    ``baselines`` are (energy, name, color, line style) lines from
+    ``baseline_lines``. They go in the legend only, since they can sit right
+    next to the other lines.
     """
-    for (y, name), shade in zip(baselines, (INK, MUTED)):
-        ax.axhline(y, color=shade, lw=1.5, ls=":", zorder=1, label=f"{name}: {y:.2f}")
-    energies = [*energies, *(y for y, _ in baselines)]
+    for y, name, color, style in baselines:
+        ax.axhline(y, color=color, lw=1.5, ls=style, zorder=1, label=f"{name}: {y:.2f}")
+    energies = [*energies, *(line[0] for line in baselines)]
     # The two energies can be close together, so their labels sit in the right
     # margin, one above its line and one below.
     for y, name, dash, va in [
@@ -315,7 +342,11 @@ def plot(
         label=f"Lowest reached: {reached:.2f}",
     )
     ax.set_title(title, loc="left", color=INK)
-    ax.set_ylabel(r"$\langle H_C \rangle$ (scaled cost + penalties)")
+    alpha = data.get("cvar_alpha", 1)  # older files minimized <H>
+    if alpha < 1:  # history is the average of the cheapest alpha of the shots
+        ax.set_ylabel(f"CVaR: mean of cheapest {alpha:.0%} of shots")
+    else:
+        ax.set_ylabel(r"$\langle H_C \rangle$ (scaled cost + penalties)")
     finish_panel(
         ax, [e for h in history for e in h], low, low_name, worst, log, top_lines
     )
@@ -379,6 +410,11 @@ def print_summary(
         print(f"{'Random average:':<22}{rand['uniform']:.4f}")
         if rand["biased"] is not None:
             print(f"{'  same P(1) as final:':<22}{rand['biased']:.4f}")
+        if rand["cvar"] is not None:
+            label = f"Random CVaR({rand['alpha']:g}):"
+            print(f"{label:<22}{rand['cvar']:.4f} (median)")
+        if rand["cvar_biased"] is not None:
+            print(f"{'  same P(1) as final:':<22}{rand['cvar_biased']:.4f} (median)")
         print(f"{'Random best of shots:':<22}{rand['best_of']:.4f} (median)")
         if rand["best_of_biased"] is not None:
             print(f"{'  same P(1) as final:':<22}{rand['best_of_biased']:.4f} (median)")
